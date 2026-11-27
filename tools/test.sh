@@ -10,7 +10,9 @@ out="${TMPDIR:-/tmp}/imubump_test_web_util"
 c++ -std=c++17 -Wall -Wextra -Werror -DNDEBUG -Iinclude test/native/test_web_util.cpp -o "$out"
 "$out"
 if [ "${1:-}" = "--build" ]; then
-  echo "== firmware build (pio run -e s3)"
-  pio run -e s3
+  PIO=pio
+  command -v pio >/dev/null 2>&1 || PIO="$HOME/.platformio/penv/bin/pio"   # PlatformIO's default install
+  echo "== firmware build ($PIO run -e s3)"
+  "$PIO" run -e s3
 fi
 echo "== all tests passed"

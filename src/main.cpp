@@ -32,7 +32,12 @@
 #if !CONFIG_ESP_TASK_WDT_INIT || CONFIG_ESP_TASK_WDT_TIMEOUT_S < 5
 #error "imubump expects the task watchdog enabled with a timeout of 5 s or more"
 #endif
+#if __has_include("secrets.h")              // optional compile-time default network (gitignored)
 #include "secrets.h"
+#else
+#define WIFI_SSID ""                        // none: access point only until a network is saved from the page
+#define WIFI_PASS ""
+#endif
 #include "index_html.h"
 #include "web_util.h"
 

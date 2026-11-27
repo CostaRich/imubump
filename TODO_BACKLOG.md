@@ -24,6 +24,4 @@
 
 ## Project
 
-- [ ] TD-11 GitHub Action: `node test/pure.test.js`, the native helper test, and `pio run` on every push and PR.
-- [ ] TD-19 Wire both test suites into one command (`tools/test.sh` or a `pio test` native env), and use it from TD-11 and the README.
 - [ ] TD-20 README hardware notes for battery power (USB power bank, expected current, run time) and mounting on mobile robots.

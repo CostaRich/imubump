@@ -11,9 +11,13 @@
 - [x] TD-12 Pin the PlatformIO platform to the version known to build and run (currently unpinned `espressif32`).
 - [x] TD-13 README privacy note: the sensor picks up voice-band vibration, so saved sessions can contain it.
 
+- [x] TD-11 GitHub Action: `node test/pure.test.js`, the native helper test, and `pio run` on every push and PR.
+- [x] TD-19 Wire both test suites into one command (`tools/test.sh` or a `pio test` native env), and use it from TD-11 and the README.
+
 Notes:
 - TD-2: tested with the `s3-wdt-test` build. `GET /hang` led to a reboot with "last reset: task watchdog".
 - TD-8: the review also moved the "which resets are faults" decision into the firmware (`reset_fault` in `/status`).
   An overwritten resume point no longer counts as skipped; only lag that builds up mid-stream does.
 - TD-12: an unpinned `espressif32` resolves to the official Arduino 2.x platform, which can't build this code.
   Pinned to pioarduino 55.03.37.
+- TD-11/TD-19: `tools/test.sh [--build]` runs everything; `.github/workflows/ci.yml` runs it with the firmware build on push and PR.

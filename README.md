@@ -214,8 +214,8 @@ no internet):
 
 ## Tests
 
-    node test/pure.test.js
-    c++ -std=c++17 -Iinclude test/native/test_web_util.cpp -o /tmp/test_web_util && /tmp/test_web_util
+    tools/test.sh            # page logic (node) + firmware helpers (native C++)
+    tools/test.sh --build    # ... and the firmware build; this is what CI runs on every push
 
 - `test/pure.test.js` covers the page's data code: the frame parser, the FFT, bump detection
   and metrics (Δv checked against an analytic pulse), the history summaries against brute

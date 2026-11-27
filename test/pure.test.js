@@ -2,7 +2,7 @@
 const fs = require('fs'), assert = require('assert');
 const html = fs.readFileSync(__dirname + '/../web/index.html', 'utf8');
 const pure = html.split('// ==PURE-BEGIN==')[1].split('// ==PURE-END==')[0];
-const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, missingSamples, BLK, HOP, NBIN};')();
+const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, missingSamples, bandEdges, windowFeatures, BLK, HOP, NBIN};')();
 
 // 1. Parser: build a frame exactly as the firmware does (LE header, BE samples), split it across chunks.
 function frame(seq, samples) {
@@ -158,3 +158,25 @@ console.log('list merge ok');
 // 14. Lost-sample accounting for the status line.
 assert.strictEqual(M.missingSamples(PS), 500); assert.strictEqual(M.missingSamples(PR), 1);
 console.log('missing samples ok');
+
+// 15. Baseline features (TD-1.1).
+const ed = M.bandEdges(12, 2, 64);
+assert.strictEqual(ed[0], 2); assert.strictEqual(ed[ed.length - 1], 64);
+for (let i = 1; i < ed.length; i++) assert.ok(ed[i] > ed[i - 1], 'edges strictly increase ' + ed);
+assert.ok(ed.length - 1 >= 8, 'at least 8 distinct bands: ' + ed);
+const narrow = M.bandEdges(12, 2, 6);            // fewer bins than bands: one-bin bands, never past q1
+assert.deepStrictEqual(narrow, [2, 3, 4, 5, 6]);
+assert.deepStrictEqual(M.bandEdges(1, 2, 64), [2, 64]);
+// gravity on z, a 140 Hz tone in the second half, a gap in the middle
+const PF = M.makeProcessor(20000); PF.thr = 99;
+for (let s = 0; s < 4000; s++) PF.add(s, 0, 0, 1, 0, 0, 0);
+for (let s = 4200; s < 8000; s++) PF.add(s, 0.2 * Math.sin(2 * Math.PI * 140 * s / 1125), 0, 1, 0, 0, 0);
+const F = M.windowFeatures(PF, 0, 8000);
+assert.ok(F.rows.length > 100, 'rows ' + F.rows.length);
+assert.ok(F.rows.every(r => r[0] + F.win <= 4000 || r[0] >= 4200), 'no window spans the gap');
+const quiet = F.rows.find(r => r[0] >= 2000), tone = F.rows.find(r => r[0] >= 6000);
+assert.ok(Math.abs(quiet[4] - 1) < 1e-3 && Math.abs(quiet[2]) < 1e-3, 'low-passed accel shows gravity on z');
+assert.ok(tone[1] > 50 * quiet[1] + 0.05, 'vibration RMS rises with the tone: ' + quiet[1] + ' -> ' + tone[1]);
+const bands = tone.slice(5), peak = bands.indexOf(Math.max(...bands));
+assert.ok(F.bandHz[peak] <= 140 && F.bandHz[peak + 1] > 140, 'peak band ' + F.bandHz[peak].toFixed(0) + '-' + F.bandHz[peak + 1].toFixed(0) + ' Hz holds 140 Hz');
+console.log('window features ok:', F.rows.length, 'windows,', bands.length, 'bands, tone peak in', F.bandHz[peak].toFixed(0) + '-' + F.bandHz[peak + 1].toFixed(0), 'Hz');

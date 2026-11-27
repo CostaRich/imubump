@@ -352,6 +352,53 @@ function* replaySteps(dec, P, chunk, over) {
   if (m.t0 >= 0) P.t0 = m.t0;
 }
 
+// ---------- baseline features (design goal G5, TD-1.1) ----------
+// Log-spaced band edges over spectrogram bins [q0, q1): integer bin indices, each band at least one bin
+// wide, so the narrow low bands do not collapse onto the same bin.
+// If [q0, q1) has fewer than nb bins, fewer (one-bin) bands come back.
+function bandEdges(nb, q0, q1) {
+  const e = [q0];
+  for (let i = 1; i <= nb && e[e.length - 1] < q1; i++) {
+    const v = Math.round(q0 * Math.pow(q1 / q0, i / nb));
+    e.push(Math.min(q1, Math.max(v, e[e.length - 1] + 1)));
+  }
+  if (e[e.length - 1] < q1) e.push(q1);
+  return e;
+}
+
+// Feature vectors for samples [a, b) in windows of `win` samples (default 50 ms). Each row:
+//   [startSeq, vibRms_g, lpAx_g, lpAy_g, lpAz_g, band0_dB, band1_dB, ...]
+// vibRms: RMS of the vibration trace over the window. lpA*: mean accel per axis (a low-pass; shows the
+// commanded motion and gravity). band_dB: mean spectrogram power per log-spaced band, above the high-pass.
+// Windows with missing data (gaps, before the first spectrogram column) are skipped. Spectrogram columns
+// never straddle a gap: after one, the processor computes none until NFFT new samples have arrived.
+function windowFeatures(P, a, b, win, nb) {
+  win = win || Math.max(1, Math.round(0.05 * P.fs)); nb = nb || 12;
+  const q0 = Math.max(1, Math.ceil(P.fc * NFFT / P.fs)), edges = bandEdges(nb, q0, NBIN), nbands = edges.length - 1;
+  a = Math.max(a, P.oldest()); b = Math.min(b, P.latest + 1);
+  const rows = [], gaps = P.missing;           // ascending; walked once as the windows advance
+  let gi = 0;
+  for (let s = a; s + win <= b; s += win) {
+    while (gi < gaps.length && gaps[gi][0] + gaps[gi][1] <= s) gi++;
+    if (gi < gaps.length && gaps[gi][0] < s + win) continue;   // window overlaps a gap
+    let v2 = 0; const lp = [0, 0, 0];
+    for (let t = s; t < s + win; t++) {
+      const v = P.vib[t % P.cap]; v2 += v * v;
+      for (let k = 0; k < 3; k++) lp[k] += P.ch[k][t % P.cap] / ACC_LSB;
+    }
+    const pw = new Float64Array(nbands); let ncol = 0;
+    for (let col = Math.ceil(s / HOP); col * HOP < s + win; col++) {
+      const k = col % P.ncol; if (P.colTag[k] !== col) continue; ncol++;
+      for (let j = 0; j < nbands; j++) for (let q = edges[j]; q < edges[j + 1]; q++) pw[j] += Math.pow(10, (P.spec[k * NBIN + q] - DB0) / 10);
+    }
+    if (!ncol) continue;
+    const row = [s, Math.sqrt(v2 / win), lp[0] / win, lp[1] / win, lp[2] / win];
+    for (let j = 0; j < nbands; j++) row.push(10 * Math.log10(pw[j] / ncol + 1e-12));
+    rows.push(row);
+  }
+  return { rows, edges, bandHz: edges.map(q => q * P.fs / NFFT), win };
+}
+
 // Bumps and marks merged for the side list, newest first.
 function listItems(P) {
   const items = P.events.map(e => ({ type: 'bump', seq: e.start, ref: e })).concat(P.marks.map(m => ({ type: 'mark', seq: m, ref: m })));

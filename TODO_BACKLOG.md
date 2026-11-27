@@ -3,7 +3,7 @@
 ## Learned baseline and anomaly alarms (design goal G5)
 
 - [ ] TD-1 Learn "normal" from good runs and flag anything outside it
-  - [ ] TD-1.1 Features per 50 ms window: vibration RMS, low-passed accel, power in about 12 log-spaced bands from the spectrogram. Pure function with tests.
+  - [x] TD-1.1 Features per 50 ms window: vibration RMS, low-passed accel, power in about 12 log-spaced bands from the spectrogram. Pure function with tests.
   - [ ] TD-1.2 Run segmentation: a run starts at a mark or an external trigger (TD-21). Optionally split phases from the low-passed accel (speeding up, constant speed, slowing down, stopped).
   - [ ] TD-1.3 Envelope: for each phase or time bin, the mean and sd (or p5/p50/p95) of each feature over N selected runs. Saved as JSON and loadable in the page.
   - [ ] TD-1.4 Score a run: z per feature per window, with CUSUM and EWMA on top. Show the alarm on the page and in the bump list.

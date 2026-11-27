@@ -1,0 +1,222 @@
+# imubump
+
+A small wireless impact and vibration sensor. You attach it to anything that moves, gets knocked
+or vibrates, and it measures each collision live in your browser: how hard it hit, how much
+energy it carried, how long it rang, and at what frequency.
+
+An ESP32-S3 reads a 9-axis IMU about 1144 times a second and streams the raw data over WiFi to a
+single self-contained web page. The page does the analysis and shows it several ways at once:
+- raw acceleration and rotation
+- a vibration trace with gravity and slow motion removed
+- a live spectrogram
+- a list of detected impacts with their measurements
+- up to two hours of history to scroll, zoom, save and replay
+
+## What it's good for
+
+- **Measuring impacts.** Each detected collision is reported several ways:
+  - **peak** vibration (g)
+  - **energy** (the integral of squared high-passed acceleration, g²·ms)
+  - **Δv**, the velocity change the impact caused (mm/s). This is the closest to "how hard
+    did it hit", since kinetic energy goes with Δv².
+  - **duration**, and the **dominant frequency** of the ringing that followed
+
+  A soft shove and a sharp tap can have the same peak but very different energy and Δv, so
+  having all of them helps tell kinds of contact apart. Change the threshold afterwards on a
+  saved recording and the detection re-runs over the whole file.
+- **Seeing vibration as a spectrum.** The spectrogram covers 0-560 Hz with about 9 Hz
+  resolution, updated 35 times a second:
+  - A tap shows as a bright vertical streak, because a short impulse excites every frequency.
+  - A motor, fan or pump shows as horizontal lines at its rotation rate and harmonics.
+  - Hum near the board and your voice shows up as a line that follows your pitch.
+  - Tapping a structure shows its resonant frequencies as the bands that keep ringing after
+    the streak.
+- **Mapping terrain from a robot or rover.** Strap it to a small wheeled robot, a
+  robot-vacuum-style base or an RC car, and drive around:
+  - The vibration trace becomes a live roughness reading: near zero on smooth floor, higher
+    on tile grout, carpet edges, gravel or grass.
+  - Kerbs, thresholds and collisions with furniture show up as bumps, with their energy
+    and Δv.
+  - Wheel and motor speeds show as lines on the spectrogram, so you can tell vibration
+    the chassis makes itself from vibration that comes from the ground.
+  - Save a run and replay it to compare surfaces or routes.
+- **Telling smooth from rough.** Mount it on anything that moves, such as a drawer, a door, a
+  sliding stage or a machine part. A smooth motion leaves the vibration trace near zero, while
+  a snag, chatter or collision stands out right away. Record a good run, press **auto** to set
+  the threshold from it, and anything rougher gets flagged.
+
+## Parts, and why these
+
+### Microcontroller: ESP32-S3 with 16 MB flash, 8 MB PSRAM and an external antenna (LB-ESP32S3-N16R8, IPEX variant)
+
+- **WiFi built in.** The board has to stream data off a moving part with no cable to the
+  laptop. The ESP32 family has 2.4 GHz WiFi on chip, and the Arduino core runs an access
+  point and a station at the same time. That lets the board run its own network anywhere
+  and also join an existing one.
+- **External antenna (IPEX/u.FL).** A PCB antenna on a board strapped to a machine is
+  shielded by whatever metal is around it. With a cable-connected antenna, the antenna can
+  sit where it has a clear path out, outside a metal enclosure for example. The IPEX
+  variant has **no PCB antenna**, so attach the antenna before powering it.
+- **8 MB PSRAM.** The firmware keeps a 120 s ring buffer of raw samples (1.6 MB) on the
+  board. When WiFi drops, the page reconnects and asks for everything since the last sample
+  it has, so a dropout of up to two minutes loses no data. Boards without PSRAM could only
+  hold a few seconds.
+- **Two cores.** Core 1 does nothing but drain the IMU's FIFO. Core 0 runs WiFi and the web
+  server. A slow browser or a WiFi stall can't make the sampling loop miss its deadline.
+- **Native USB.** The S3 enumerates as a USB serial port by itself, so there's no USB-UART
+  bridge chip and no driver to install. Flashing and the serial log go over the same cable.
+
+### IMU: TDK InvenSense ICM-20948 on the SparkFun 9DoF breakout (SEN-15335)
+
+- **Accelerometer range up to ±16 g.** Hard contacts between metal parts produce short,
+  high peaks that would clip a ±2 g or ±4 g sensor. At ±16 g the resolution is still
+  2048 counts per g (about 0.5 mg), well below the ~4 mg noise of a smooth move.
+- **Gyro range up to ±2000 deg/s** (±1000 used here). Many impacts twist the thing they hit as well as
+  shaking it, and the gyro shows that.
+- **Hardware FIFO.** The chip queues samples itself, so the ESP32 reads them in bursts
+  every 2 ms. Timing then comes from the sensor's own clock rather than from
+  software polling, and no samples are dropped when the processor is busy.
+- **On-chip low-pass filters.** The accel filter is set to 473 Hz and the gyro filter to
+  197 Hz, both below the 562 Hz Nyquist limit of the 1125 Hz sample rate. That keeps
+  high-frequency ringing from folding back as fake low-frequency content.
+- **Current part.** The ICM-20948 is TDK's successor to the MPU-9250, which TDK has
+  discontinued. It also has a magnetometer (AK09916), which this project doesn't use yet.
+- **SparkFun breakout.** It runs at 3.3 V like the ESP32, so there's no level shifting. It
+  has I2C pull-ups on board, and its default address is 0x69. The Qwiic connectors
+  allow a solderless connection; here it is soldered to headers for a rigid joint that
+  won't rattle (see Mounting).
+
+### Why I2C at 1125 Hz
+
+The sample rate is set by the IMU, not the bus. With the anti-aliasing filters on, the
+ICM-20948's fastest output rate is 1.125 kHz; this chip's clock measures about 1.7% fast,
+so 1144 Hz in practice. Twelve bytes per sample at that rate uses about a third of a 400 kHz
+I2C bus, which leaves margin for register reads and retries. Going faster would mean turning
+the filters off (aliasing) and moving to SPI. That's possible on this chip, but bumps
+show up clearly at 1 kHz.
+
+## Wiring
+
+| ICM-20948 breakout | ESP32-S3 |
+|---|---|
+| 3V3 | 3V3 |
+| GND | GND |
+| SDA | GPIO 8 |
+| SCL | GPIO 9 |
+
+GPIO 8/9 are the S3's default I2C pins. Avoid GPIO 35-37 on N16R8 boards (used by the
+octal PSRAM). Pins and the I2C clock are at the top of `src/main.cpp`. If nothing answers
+at boot, the serial log runs a per-wire test that says which line isn't reaching the IMU.
+
+## Mounting
+
+The board can only report what reaches it. Bolt or zip-tie the S3 and the IMU into one rigid
+package and fix that to the moving part. Anything loose, such as the board on a foam pad
+or a dangling cable, adds its own rattles and resonances, which show up as bumps or as a
+constant horizontal band on the spectrogram. Do one smooth run first and learn what normal
+looks like. Power it from a USB battery on the moving part.
+
+## Security
+
+This is a bench instrument, not a secured device. Anyone who can reach it over WiFi can view
+the data and change its WiFi settings. That means anyone on its own access point (whose
+password is a constant in the source) or on a network it has joined.
+- The WiFi endpoints require a custom header. That stops other web pages in your browser from
+  reconfiguring it, but it does nothing against someone who deliberately sends requests to it.
+- The saved WiFi password is stored unencrypted in flash.
+- Before leaving it on a shared network, change `AP_PASS` in `src/main.cpp`, and
+  don't save credentials you care about.
+
+## Build and flash
+
+Needs PlatformIO (pioarduino espressif32 platform, Arduino-ESP32 3.x). Board profile
+`esp32-s3-devkitc1-n16r8`.
+
+    pio run -t upload
+    pio device monitor
+
+If an upload to the running board fails with "No serial data received", put it into the
+bootloader with a 1200-baud open of its port. It then shows up as a different
+`/dev/cu.usbmodem*` port, and the upload goes there.
+
+## Use
+
+The board always runs its own access point: SSID `imubump`, password `bumpbump`,
+http://192.168.4.1/ . To also put it on an existing network, press **wifi** on the page,
+scan, pick a network and type its password. It is saved in flash and joined on every boot;
+the page then shows the board's address on that network (also http://imubump.local/ where
+mDNS works). WPA2/WPA3 personal only: no WPA2-Enterprise, no captive-portal guest networks.
+If the network is unreachable for 30 s the board stops trying (the access point keeps working).
+`include/secrets.h` can set a compile-time default network; one saved from the page wins.
+
+Open `web/index.html` straight from disk (or add `?demo` to the URL) for synthetic data,
+so you can check the page without the board.
+
+- **accel / gyro**: raw, drawn min/max per pixel so a one-sample spike is never hidden.
+- **vibration**: accel with gravity and slow motion removed (high-pass, 10 Hz
+  default), RMS over 25 samples (~22 ms). Smooth motion sits near zero; a knock spikes.
+  **log vibration** shows small and large bumps on one scale.
+- **spectrogram**: 0-560 Hz, all three axes, dB. Impacts show as broadband vertical streaks.
+  Zoomed out, each pixel is the max over the columns it covers.
+- **bumps**: vibration crossing the threshold. Record one smooth, normal run and press **auto**
+  to set the threshold to 4x the 99th percentile of what is in view. Each bump lists:
+  peak RMS (g); **E**, the summed squared high-passed accel over the bump (g²·ms, a relative
+  energy measure); **Δv**, the integrated accel minus the pre-bump baseline (mm/s, the
+  velocity change, i.e. how hard it hit); duration; dominant frequency. Click one to zoom to it.
+- **history**: the tab keeps the last 60 minutes (**keep** selects 10-120; about 75 MB per
+  hour). The strip on top shows all of it; drag its box or click to jump. On the charts: drag
+  to pan, scroll/pinch to zoom, **live** (space) to follow new data again. Keys: arrows, + / -.
+- **save** downloads everything in memory as a `.imub` session (raw samples, about 50 MB per
+  hour). **open** plays one back; in playback, changing threshold or high-pass re-runs
+  detection on the whole file. Live collection continues meanwhile.
+- **csv view** exports the samples in view (up to 15 min), **csv bumps** the bump list.
+  The board's own `/csv?s=N` gives the last N s of its 120 s buffer.
+- **mark** (or `m`) drops a blue line and a blue entry in the side list, e.g. when a test starts. Click the entry to jump back to it.
+
+Wall-clock times on bumps are estimated from when the page connected (±0.1 s, drifting a few
+seconds per hour); elapsed times are exact.
+
+## How it works
+
+**Firmware** (`src/main.cpp`, no libraries beyond the Arduino core):
+- A task on core 1 drains the IMU FIFO every ~2 ms, reading only complete 12-byte records.
+  It uses the chip's overflow flag to detect lost data, and re-initialises the IMU after
+  repeated I2C errors.
+- Records go into a 120 s ring buffer in PSRAM, indexed by a sequence number.
+- A small hand-written HTTP server on core 0 serves:
+  - `/`, the page, embedded at build time by `tools/embed_html.py`
+  - `/stream?from=SEQ`, endless binary frames: a 16-byte header with sequence number and
+    health counters, then raw samples
+  - `/status`, JSON
+  - `/csv?s=N`
+  - `/scan`
+  - `POST /wifi`
+- The page reconnects with `from=` after a drop, so nothing still in the ring is lost.
+  WiFi settings are kept in NVS flash. The WiFi endpoints require a custom header, which
+  stops other web pages from changing the settings behind your back.
+
+**Page** (`web/index.html`, one file, no CDN, so it works on the board's own network with
+no internet):
+- The board ships only raw samples; all the analysis runs in the browser. That keeps the
+  firmware simple and lets a saved session be re-analysed with different settings.
+- Vibration is a first-order high-pass (10 Hz default) followed by a 25-sample RMS of the
+  three-axis magnitude.
+- The spectrogram is a 128-point Hann-windowed FFT every 32 samples, with power summed
+  over the axes.
+- Bump energy is the sum of the squared high-passed magnitude over the bump.
+- Δv integrates acceleration minus a 2 Hz low-pass baseline taken from before the trigger.
+- History is stored compactly (about 18 bytes per sample), with min/max summaries every
+  256 samples so hour-wide views draw quickly.
+
+## Tests
+
+    node test/pure.test.js
+    c++ -std=c++17 -Iinclude test/native/test_web_util.cpp -o /tmp/test_web_util && /tmp/test_web_util
+
+- `test/pure.test.js` covers the page's data code: the frame parser, the FFT, bump detection
+  and metrics (Δv checked against an analytic pulse), the history summaries against brute
+  force, the session save/load round trip, board-reboot handling, and the list of bumps and
+  marks.
+- `test/native/test_web_util.cpp` covers the firmware's form, JSON and password helpers.
+- The IMU and WiFi code run only on the board. They are checked with the serial log and
+  `/status`.

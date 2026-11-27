@@ -1,0 +1,854 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>imubump</title>
+<style>
+:root{--bg:#111418;--fg:#d8dde3;--mut:#7d8793;--grid:#252b33;--ev:#ff4d4d;--mk:#4da3ff;--thr:#ffb84d}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:13px/1.35 system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;padding:8px 12px;border-bottom:1px solid var(--grid)}
+header b{font-size:15px}label{color:var(--mut)}.grp{display:inline-flex;gap:4px;align-items:center}
+select,input,button{background:#1c2128;color:var(--fg);border:1px solid #333b45;border-radius:4px;padding:3px 6px;font:inherit}
+button{cursor:pointer}button.on{background:#3a2a10;border-color:var(--thr)}button:disabled{opacity:.4;cursor:default}
+#status{color:var(--mut);font-family:ui-monospace,monospace;font-size:12px}#msg{color:var(--thr);font-size:12px}
+#pbbar{background:#1d2a3a;padding:6px 12px;border-bottom:1px solid var(--mk)}
+main{display:grid;grid-template-columns:1fr 300px;gap:8px;padding:8px}@media(max-width:800px){main{grid-template-columns:1fr}}
+.chart{position:relative;margin-bottom:6px}.chart span{position:absolute;left:6px;top:2px;color:var(--mut);font-size:11px;pointer-events:none}
+canvas{width:100%;display:block;background:#0c0f12;border:1px solid var(--grid);border-radius:4px;touch-action:none}
+#cO{cursor:grab}
+#side h3{margin:4px 0;font-size:13px}#events{max-height:75vh;overflow:auto;font-family:ui-monospace,monospace;font-size:12px}
+#events div{padding:3px 4px;border-bottom:1px solid var(--grid);cursor:pointer;white-space:pre}#events div:hover{background:#1c2128}
+#events div.sel{background:#2a1c1c}#events div.gone{color:var(--mut)}#events div.mk{color:var(--mk)}
+.k{display:inline-block;width:10px;height:3px;margin:0 3px 2px 6px;vertical-align:middle}
+#wifi{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;overflow:auto}
+#wifi[hidden]{display:none}#wifi .box{background:var(--bg);border:1px solid #333b45;border-radius:6px;padding:12px 16px;max-width:460px;width:100%}
+#wifi h3{margin:0 0 8px}#wNets div{padding:3px 4px;cursor:pointer;font-family:ui-monospace,monospace;font-size:12px}#wNets div:hover{background:#1c2128}
+#wNets div.no{color:var(--mut);cursor:default}.mut{color:var(--mut);font-size:12px}#wState{font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap}
+</style></head><body>
+<header><b>imubump</b>
+<span class="grp"><button id="live" class="on" title="follow live data (space)">live</button>
+<button id="zout" title="zoom out (-)">&minus;</button><button id="zin" title="zoom in (+)">+</button>
+<select id="span" title="view width"><option value="" hidden selected>zoom</option><option value="1">1 s</option><option value="2">2 s</option><option value="5">5 s</option>
+<option value="10">10 s</option><option value="30">30 s</option><option value="60">1 min</option><option value="300">5 min</option><option value="600">10 min</option>
+<option value="1800">30 min</option><option value="all">all</option></select><span id="spanTxt" class="mut"></span></span>
+<label>high-pass <select id="fc"><option>5</option><option selected>10</option><option>20</option><option>50</option></select> Hz</label>
+<span class="grp"><label>threshold <input id="thr" type="number" step="0.01" min="0" value="0.30" style="width:70px"> g</label>
+<button id="auto" title="Set threshold to 4x the 99th percentile of the vibration in view. Do this on a smooth move.">auto</button></span>
+<label><input type="checkbox" id="vlog"> log vibration</label>
+<span class="grp"><button id="mark" title="m">mark</button><button id="clear">clear bumps</button></span>
+<span class="grp"><button id="save" title="download everything in memory as a session file">save</button><button id="open" title="open a saved session for playback">open</button>
+<input type="file" id="file" accept=".imub" hidden><button id="csvv" title="samples in view, as CSV">csv view</button><button id="csve">csv bumps</button></span>
+<label>keep <select id="keep" title="history kept in this browser tab; changing it reloads the page and clears history">
+<option value="10">10 min</option><option value="30">30 min</option><option value="60">60 min</option><option value="120">120 min</option></select></label>
+<button id="wifiBtn">wifi</button>
+<span id="status">connecting...</span><span id="msg"></span></header>
+<div id="pbbar" hidden>PLAYBACK <b id="pbName"></b> <span class="mut">(threshold and high-pass changes re-run detection on the whole file)</span> <button id="pbClose">back to live</button></div>
+<main><div>
+<div class="chart"><span>history: drag to move the view, click to jump</span><canvas id="cO" height="54"></canvas></div>
+<div class="chart"><span>accel g <i class="k" style="background:#ff6b6b"></i>x<i class="k" style="background:#6bff8f"></i>y<i class="k" style="background:#6bb5ff"></i>z</span><canvas id="cA" height="170"></canvas></div>
+<div class="chart"><span>gyro deg/s <i class="k" style="background:#ff6b6b"></i>x<i class="k" style="background:#6bff8f"></i>y<i class="k" style="background:#6bb5ff"></i>z</span><canvas id="cG" height="150"></canvas></div>
+<div class="chart"><span>vibration: high-passed accel, RMS over 25 samples (g) <i class="k" style="background:var(--thr)"></i>threshold</span><canvas id="cV" height="150"></canvas></div>
+<div class="chart"><span>spectrogram, all axes (max-hold when zoomed out)</span><canvas id="cS" height="150"></canvas></div>
+<p class="mut">Drag a chart to pan, scroll or pinch to zoom, horizontal scroll pans. Keys: space live, arrows pan, + / - zoom, m mark.</p>
+</div><div id="side"><h3>Bumps and marks <span id="evn" class="mut"></span></h3>
+<p class="mut">E = energy of the high-passed accel over the bump (g&sup2;&middot;ms), &Delta;v = velocity change, Hz = dominant frequency. Click a bump to zoom to it, or a mark (blue) to jump there.</p>
+<div id="events"></div></div></main>
+<div id="wifi" hidden><div class="box"><h3>WiFi</h3><div id="wState">...</div>
+<p><button id="wScan">scan for networks</button> <span id="wScanMsg" class="mut"></span></p><div id="wNets"></div>
+<p><label>network <input id="wSsid" maxlength="32" autocomplete="off"></label></p>
+<p><label>password <input id="wPass" type="password" maxlength="64" autocomplete="off"></label> <label><input type="checkbox" id="wShow"> show</label></p>
+<p><button id="wJoin">save and join</button> <button id="wForget">forget saved network</button> <button id="wClose">close</button></p>
+<p id="wMsg" class="mut"></p>
+<p class="mut">The imubump access point stays on either way, so 192.168.4.1 keeps working. Once joined, the access point moves to that
+network's channel and your laptop may drop off it for a few seconds. Networks that need a username (WPA2-Enterprise) or a
+sign-in web page (guest/captive portal) will not work, and some guest networks block devices from talking to each other.</p>
+</div></div>
+<script>
+// ==PURE-BEGIN==
+const MAGIC = 0x4249, HDR = 16, REC = 12, FS = 1125, ACC_LSB = 2048, GYR_LSB = 32.8, G0 = 9.80665;
+const NFFT = 128, HOP = 32, NBIN = NFFT / 2, BLK = 256, CPB = BLK / HOP, DB0 = 120, RMSN = 25, TAIL = 50, MAX_EVENTS = 20000;
+const LSB = [ACC_LSB, ACC_LSB, ACC_LSB, GYR_LSB, GYR_LSB, GYR_LSB];
+
+// Reassembles frames from arbitrary stream chunks. onFrame(status, Int16Array samples, count)
+function makeParser(onFrame) {
+  let buf = new Uint8Array(0);
+  return function push(chunk) {
+    const nb = new Uint8Array(buf.length + chunk.length); nb.set(buf); nb.set(chunk, buf.length); buf = nb;
+    let off = 0;
+    while (buf.length - off >= HDR) {
+      const dv = new DataView(buf.buffer, buf.byteOffset + off);
+      if (dv.getUint16(0, true) !== MAGIC) { off++; continue; }   // resync
+      const count = dv.getUint16(2, true), need = HDR + count * REC;
+      if (buf.length - off < need) break;
+      const st = { seq: dv.getUint32(4, true), ovf: dv.getUint16(8, true), i2c: dv.getUint16(10, true),
+                   rssi: dv.getInt8(12), imu: (dv.getUint8(13) & 1) === 1, rate: dv.getUint16(14, true) };
+      const s = new Int16Array(count * 6);
+      for (let i = 0; i < count * 6; i++) s[i] = dv.getInt16(HDR + i * 2, false);   // samples are big-endian
+      onFrame(st, s, count);
+      off += need;
+    }
+    buf = buf.slice(off);
+  };
+}
+
+// Device sequence numbers restart when the board reboots; the page keeps its own monotonic sequence.
+// frame() maps a frame's first device seq to a page seq, leaving a one-sample gap if the device went backwards.
+function makeSeqMap() {
+  const M = { off: 0 };
+  M.frame = (dev, latest) => {
+    let s = dev + M.off;
+    if (latest >= 0 && s <= latest) { M.off = latest + 2 - dev; s = latest + 2; }
+    return s;
+  };
+  return M;
+}
+
+function makeFFT(n) {
+  const rev = new Uint32Array(n), bits = Math.log2(n), cos = new Float32Array(n / 2), sin = new Float32Array(n / 2);
+  for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b); rev[i] = r; }
+  for (let i = 0; i < n / 2; i++) { cos[i] = Math.cos(2 * Math.PI * i / n); sin[i] = -Math.sin(2 * Math.PI * i / n); }
+  return function (re, im) {
+    for (let i = 0; i < n; i++) { const j = rev[i]; if (j > i) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+    for (let size = 2; size <= n; size <<= 1) {
+      const half = size >> 1, step = n / size;
+      for (let i = 0; i < n; i += size) for (let j = 0; j < half; j++) {
+        const k = j * step, a = i + j, b = a + half;
+        const tr = re[b] * cos[k] - im[b] * sin[k], ti = re[b] * sin[k] + im[b] * cos[k];
+        re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+      }
+    }
+  };
+}
+
+// Holds the last `cap` samples (raw int16, 12 B) plus vibration (4 B), a spectrogram column every HOP
+// samples (Uint8 dB, ~2 B/sample) and per-BLK min/max summaries so wide views draw fast. ~18 B/sample.
+function makeProcessor(capIn, onEvent) {
+  const cap = Math.max(BLK, Math.ceil(capIn / BLK) * BLK), nblk = cap / BLK, ncol = cap / HOP;
+  const P = { cap, nblk, ncol, fs: FS, latest: -1, first: -1, t0: -1, gaps: 0, missing: [], fc: 10, thr: 0.3, events: [], marks: [],
+    ch: LSB.map(() => new Int16Array(cap)), vib: new Float32Array(cap),
+    spec: new Uint8Array(ncol * NBIN), colTag: new Int32Array(ncol).fill(-1),
+    bMin: [0, 1, 2, 3, 4, 5, 6].map(() => new Float32Array(nblk)), bMax: [0, 1, 2, 3, 4, 5, 6].map(() => new Float32Array(nblk)),
+    bTag: new Int32Array(nblk).fill(-1), sMax: new Uint8Array(nblk * NBIN), sTag: new Int32Array(nblk).fill(-1),
+    wallSeq: -1, wallMs: 0 };
+  const fft = makeFFT(NFFT), hann = new Float32Array(NFFT), re = new Float32Array(NFFT), im = new Float32Array(NFFT);
+  for (let i = 0; i < NFFT; i++) hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (NFFT - 1));
+  const sq = new Float32Array(RMSN), lpH = [0, 1, 2].map(() => new Float32Array(RMSN));
+  const hist = [0, 1, 2].map(() => new Float32Array(NFFT));
+  let sqi = 0, sqsum = 0, hi = 0, hcount = 0, prev = null, hp = [0, 0, 0], lp = [0, 0, 0], alpha = 0, beta = 0, ev = null;
+  P.setFc = fc => { P.fc = fc; const rc = 1 / (2 * Math.PI * fc); alpha = rc / (rc + 1 / P.fs); };
+  P.setFs = fs => { P.fs = fs; beta = 1 - Math.exp(-2 * Math.PI * 2 / fs); P.setFc(P.fc); };   // beta: 2 Hz low-pass for the Δv baseline
+  P.setFs(FS);
+  P.oldest = () => P.latest < 0 ? 0 : Math.max(P.first, P.latest - cap + 1);
+  P.val = (k, s) => k < 6 ? P.ch[k][s % cap] / LSB[k] : P.vib[s % cap];
+  P.timeOf = s => (s - Math.max(P.t0, 0)) / P.fs;
+  P.wallOf = s => P.wallSeq < 0 ? null : P.wallMs + (s - P.wallSeq) / P.fs * 1000;
+  P.anchorWall = (s, ms) => { P.wallSeq = s; P.wallMs = ms; };
+
+  // Dominant frequency over [a, b]: power summed across spectrogram columns, bins below the high-pass skipped.
+  P.peakFreq = function (a, b) {
+    const pw = new Float64Array(NBIN), q0 = Math.max(1, Math.ceil(P.fc * NFFT / P.fs));
+    let any = false;
+    for (let col = Math.max(0, Math.ceil(a / HOP)); col * HOP <= b; col++) {
+      const k = col % ncol; if (P.colTag[k] !== col) continue; any = true;
+      for (let q = q0; q < NBIN; q++) pw[q] += Math.pow(10, (P.spec[k * NBIN + q] - DB0) / 10);
+    }
+    if (!any) return 0;
+    let best = q0; for (let q = q0; q < NBIN; q++) if (pw[q] > pw[best]) best = q;
+    return best * P.fs / NFFT;
+  };
+  function finish(end) {
+    const e = { start: ev.start, end, peak: ev.peak, peakSeq: ev.peakSeq, energy: ev.e2 / P.fs,
+                dv: Math.hypot(ev.dv[0], ev.dv[1], ev.dv[2]) * G0, freq: P.peakFreq(ev.pre, P.latest) };
+    ev = null;
+    P.events.push(e); if (P.events.length > MAX_EVENTS) P.events.shift();
+    if (onEvent) onEvent(e);
+  }
+  function restart() { prev = null; hcount = 0; sq.fill(0); sqsum = 0; sqi = 0; }
+
+  // seq must increase; a jump is recorded as a gap and restarts the filters. Returns false if seq went backwards.
+  P.add = function (seq, ax, ay, az, gx, gy, gz) {
+    if (P.latest >= 0 && seq !== P.latest + 1) {
+      if (seq <= P.latest) return false;
+      P.gaps++; P.missing.push([P.latest + 1, seq - P.latest - 1]); if (P.missing.length > 10000) P.missing.shift();
+      if (ev) finish(P.latest);
+      restart();
+    }
+    if (P.first < 0) P.first = seq;
+    if (P.t0 < 0) P.t0 = seq;
+    const i = seq % cap, v6 = [ax, ay, az, gx, gy, gz];
+    for (let k = 0; k < 6; k++) { const r = Math.round(v6[k] * LSB[k]); P.ch[k][i] = r > 32767 ? 32767 : r < -32768 ? -32768 : r; }
+    if (prev === null) { prev = [ax, ay, az]; hp = [0, 0, 0]; lp = [ax, ay, az]; for (let k = 0; k < 3; k++) lpH[k].fill(v6[k]); }
+    let m2 = 0;
+    for (let k = 0; k < 3; k++) {
+      const a = v6[k];
+      hp[k] = alpha * (hp[k] + a - prev[k]); prev[k] = a; m2 += hp[k] * hp[k]; hist[k][hi] = hp[k];
+      lp[k] += beta * (a - lp[k]);
+    }
+    hi = (hi + 1) % NFFT; hcount++;
+    sqsum += m2 - sq[sqi]; sq[sqi] = m2;
+    const lpOld = [lpH[0][sqi], lpH[1][sqi], lpH[2][sqi]];   // baseline from RMSN samples ago, before the trigger
+    for (let k = 0; k < 3; k++) lpH[k][sqi] = lp[k];
+    sqi = (sqi + 1) % RMSN;
+    const v = Math.sqrt(Math.max(sqsum, 0) / RMSN);
+    P.vib[i] = v;
+
+    const b = Math.floor(seq / BLK), bi = b % nblk;
+    if (P.bTag[bi] !== b) { P.bTag[bi] = b; for (let k = 0; k < 7; k++) { P.bMin[k][bi] = Infinity; P.bMax[k][bi] = -Infinity; } }
+    for (let k = 0; k < 7; k++) {
+      const x = k < 6 ? P.ch[k][i] / LSB[k] : v;
+      if (x < P.bMin[k][bi]) P.bMin[k][bi] = x; if (x > P.bMax[k][bi]) P.bMax[k][bi] = x;
+    }
+
+    if (seq % HOP === 0 && hcount >= NFFT) {                  // one spectrogram column per HOP samples
+      const col = seq / HOP, o = (col % ncol) * NBIN, pw = new Float64Array(NBIN);
+      for (let k = 0; k < 3; k++) {
+        for (let j = 0; j < NFFT; j++) { re[j] = hist[k][(hi + j) % NFFT] * hann[j]; im[j] = 0; }
+        fft(re, im);
+        for (let q = 0; q < NBIN; q++) pw[q] += re[q] * re[q] + im[q] * im[q];
+      }
+      const sb = Math.floor(col / CPB), so = (sb % nblk) * NBIN;
+      if (P.sTag[sb % nblk] !== sb) { P.sTag[sb % nblk] = sb; P.sMax.fill(0, so, so + NBIN); }
+      for (let q = 0; q < NBIN; q++) {
+        const d = Math.round(10 * Math.log10(pw[q] + 1e-12) + DB0), u = d < 0 ? 0 : d > 255 ? 255 : d;
+        P.spec[o + q] = u; if (u > P.sMax[so + q]) P.sMax[so + q] = u;
+      }
+      P.colTag[col % ncol] = col;
+    }
+
+    // Bump: starts when vibration crosses thr, ends after TAIL samples below 0.7 thr. Energy and Δv include
+    // the RMSN samples that led up to the trigger and the TAIL afterwards.
+    if (!ev && v > P.thr) {
+      const n = Math.min(RMSN, hcount);
+      ev = { start: seq, pre: seq - n + 1, peak: v, peakSeq: seq, below: 0, e2: sqsum, dv: [0, 0, 0], base: lpOld };
+      for (let s = seq - n + 1; s <= seq; s++) for (let k = 0; k < 3; k++) ev.dv[k] += (P.ch[k][s % cap] / ACC_LSB - lpOld[k]) / P.fs;
+    } else if (ev) {
+      ev.e2 += m2;
+      for (let k = 0; k < 3; k++) ev.dv[k] += (v6[k] - ev.base[k]) / P.fs;
+      if (v > ev.peak) { ev.peak = v; ev.peakSeq = seq; }
+      ev.below = v < P.thr * 0.7 ? ev.below + 1 : 0;
+      P.latest = seq;
+      if (ev.below >= TAIL) finish(seq - TAIL);
+    }
+    P.latest = seq;
+    return true;
+  };
+  P.addFrame = function (st, s, count) {
+    for (let n = 0; n < count; n++) {
+      const o = n * 6;
+      P.add(st.seq + n, s[o] / ACC_LSB, s[o + 1] / ACC_LSB, s[o + 2] / ACC_LSB, s[o + 3] / GYR_LSB, s[o + 4] / GYR_LSB, s[o + 5] / GYR_LSB);
+    }
+  };
+  return P;
+}
+
+// Min and max of channel k (0-5 sensor, 6 vibration) over samples [a, b), using block summaries for the middle.
+function rangeMinMax(P, k, a, b) {
+  a = Math.max(a, P.oldest()); b = Math.min(b, P.latest + 1);
+  if (b <= a) return null;
+  let lo = Infinity, hi = -Infinity;
+  const scan = (x, y) => { for (let s = x; s < y; s++) { const v = P.val(k, s); if (v < lo) lo = v; if (v > hi) hi = v; } };
+  const b0 = Math.ceil(a / BLK), b1 = Math.floor(b / BLK);
+  if (b1 - b0 >= 2) {
+    scan(a, b0 * BLK); scan(b1 * BLK, b);
+    for (let blk = b0; blk < b1; blk++) {
+      const j = blk % P.nblk; if (P.bTag[j] !== blk) continue;
+      if (P.bMin[k][j] < lo) lo = P.bMin[k][j]; if (P.bMax[k][j] > hi) hi = P.bMax[k][j];
+    }
+  } else scan(a, b);
+  return lo <= hi ? [lo, hi] : null;
+}
+
+// Per-bin max (Uint8 dB) over spectrogram columns [c0, c1) into out. Returns false if no column is available.
+function specMax(P, c0, c1, out) {
+  out.fill(0);
+  let any = false;
+  const take = (src, o) => { for (let q = 0; q < NBIN; q++) if (src[o + q] > out[q]) out[q] = src[o + q]; any = true; };
+  const cols = (x, y) => { for (let c = Math.max(x, 0); c < y; c++) { const k = c % P.ncol; if (P.colTag[k] === c) take(P.spec, k * NBIN); } };
+  const b0 = Math.ceil(c0 / CPB), b1 = Math.floor(c1 / CPB);
+  if (b1 - b0 >= 2) {
+    cols(c0, b0 * CPB); cols(b1 * CPB, c1);
+    for (let blk = Math.max(b0, 0); blk < b1; blk++) { const j = blk % P.nblk; if (P.sTag[j] === blk) take(P.sMax, j * NBIN); }
+  } else cols(c0, c1);
+  return any;
+}
+
+function makeYScale(lo, hi, H, log) {
+  if (log) { const l0 = Math.log10(lo), l1 = Math.log10(hi); return v => H - (Math.log10(Math.max(v, lo)) - l0) / (l1 - l0) * H; }
+  return v => H - (v - lo) / (hi - lo) * H;
+}
+function logTicks(lo, hi) {
+  const out = [];
+  for (let d = Math.floor(Math.log10(lo)); d <= Math.ceil(Math.log10(hi)); d++)
+    for (const m of [1, 2, 5]) { const v = m * Math.pow(10, d); if (v >= lo && v <= hi) out.push(v); }
+  return out;
+}
+
+// Contiguous [seq, n] runs of retained samples, skipping recorded gaps.
+function sessionSegments(P) {
+  const segs = [], end = P.latest + 1;
+  if (P.latest < 0) return segs;
+  let s = P.oldest();
+  for (const [ms, mn] of P.missing) {
+    if (ms + mn <= s) continue;
+    if (ms >= end) break;
+    if (ms > s) segs.push([s, ms - s]);
+    s = Math.max(s, ms + mn);
+  }
+  if (end > s) segs.push([s, end - s]);
+  return segs;
+}
+
+// Session file: "IMUB" | u32 version | u32 json length | json | pad to 2 | int16 LE samples, 6 per record, per segment.
+function encodeSession(P, extra) {
+  const segs = sessionSegments(P), oldest = P.oldest();
+  const meta = Object.assign({ format: 'imubump session', version: 1, fs: P.fs, fc: P.fc, thr: P.thr, acc_lsb: ACC_LSB, gyr_lsb: GYR_LSB,
+    t0: P.t0, wallSeq: P.wallSeq, wallMs: P.wallMs, marks: P.marks.filter(m => m >= oldest), segments: segs }, extra || {});
+  const json = new TextEncoder().encode(JSON.stringify(meta)), head = new ArrayBuffer(12), dv = new DataView(head);
+  dv.setUint8(0, 73); dv.setUint8(1, 77); dv.setUint8(2, 85); dv.setUint8(3, 66);   // "IMUB"
+  dv.setUint32(4, 1, true); dv.setUint32(8, json.length, true);
+  const parts = [head, json, new Uint8Array(json.length % 2)];
+  const CH = 1 << 20;
+  for (const [s0, n] of segs) for (let j0 = 0; j0 < n; j0 += CH) {
+    const m = Math.min(CH, n - j0), d = new Int16Array(m * 6);
+    for (let j = 0; j < m; j++) { const i = (s0 + j0 + j) % P.cap; for (let k = 0; k < 6; k++) d[j * 6 + k] = P.ch[k][i]; }
+    parts.push(d);
+  }
+  return parts;
+}
+function decodeSession(buf) {
+  if (buf.byteLength < 12) throw new Error('not an imubump session (too short)');
+  const dv = new DataView(buf);
+  if (String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)) !== 'IMUB') throw new Error('not an imubump session file');
+  if (dv.getUint32(4, true) !== 1) throw new Error('unsupported session version ' + dv.getUint32(4, true));
+  const jl = dv.getUint32(8, true);
+  if (12 + jl > buf.byteLength) throw new Error('session file is truncated');
+  const meta = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 12, jl)));
+  let off = 12 + jl + (jl % 2);
+  const segs = [];
+  for (const [seq, n] of meta.segments) {
+    const bytes = n * 12;
+    if (off + bytes > buf.byteLength) throw new Error('session file is truncated');
+    segs.push({ seq, n, data: new Int16Array(buf.slice(off, off + bytes)) });
+    off += bytes;
+  }
+  return { meta, segs };
+}
+function sessionSpan(dec) { if (!dec.segs.length) return 0; const l = dec.segs[dec.segs.length - 1]; return l.seq + l.n - dec.segs[0].seq; }
+// Feeds a decoded session into P, yielding progress (0..1) every `chunk` samples. over: {thr, fc} overrides.
+function* replaySteps(dec, P, chunk, over) {
+  const m = Object.assign({}, dec.meta, over || {});
+  P.setFs(m.fs); P.setFc(m.fc); P.thr = m.thr; P.anchorWall(m.wallSeq, m.wallMs); P.marks = (m.marks || []).slice();
+  let total = 0, done = 0; for (const s of dec.segs) total += s.n;
+  for (const sg of dec.segs) {
+    const d = sg.data;
+    for (let j = 0; j < sg.n; j++) {
+      const o = j * 6;
+      P.add(sg.seq + j, d[o] / ACC_LSB, d[o + 1] / ACC_LSB, d[o + 2] / ACC_LSB, d[o + 3] / GYR_LSB, d[o + 4] / GYR_LSB, d[o + 5] / GYR_LSB);
+      if (++done % chunk === 0) yield done / total;
+    }
+  }
+  if (m.t0 >= 0) P.t0 = m.t0;
+}
+
+// Bumps and marks merged for the side list, newest first.
+function listItems(P) {
+  const items = P.events.map(e => ({ type: 'bump', seq: e.start, ref: e })).concat(P.marks.map(m => ({ type: 'mark', seq: m, ref: m })));
+  return items.sort((a, b) => b.seq - a.seq);
+}
+function eventsCsv(P) {
+  const rows = ['start_s,end_s,wall_time,duration_ms,peak_g,energy_g2ms,dv_mm_s,freq_hz'];
+  for (const e of P.events) {
+    const w = P.wallOf(e.start);
+    rows.push([P.timeOf(e.start).toFixed(4), P.timeOf(e.end).toFixed(4), w === null ? '' : new Date(w).toISOString(),
+      ((e.end - e.start + 1) / P.fs * 1000).toFixed(1), e.peak.toFixed(4), (e.energy * 1000).toFixed(3), (e.dv * 1000).toFixed(1), e.freq.toFixed(0)].join(','));
+  }
+  return rows.join('\n') + '\n';
+}
+function samplesCsv(P, a, b) {
+  a = Math.max(a, P.oldest()); b = Math.min(b, P.latest + 1);
+  const rows = ['seq,t_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,vib_g'];
+  for (let s = a; s < b; s++) {
+    const r = [s, P.timeOf(s).toFixed(5)];
+    for (let k = 0; k < 6; k++) r.push(P.val(k, s).toFixed(k < 3 ? 4 : 2));
+    r.push(P.vib[s % P.cap].toFixed(4));
+    rows.push(r.join(','));
+  }
+  return rows.join('\n') + '\n';
+}
+
+// Synthetic data for ?demo: gravity, a slow reach-and-return motion, and a bump every few seconds.
+function makeDemo() {
+  let t = 0, bumpAt = 2500, bumpAmp = 0, bumpT = 0;
+  const rnd = () => (Math.random() - 0.5) * 2;
+  return function (n) {
+    const out = new Int16Array(n * 6);
+    for (let i = 0; i < n; i++, t++) {
+      const s = t / FS, move = 0.15 * Math.sin(2 * Math.PI * 0.25 * s);
+      if (t === bumpAt) { bumpAmp = 0.5 + Math.random() * 2.5; bumpT = 0; bumpAt = t + 2000 + Math.floor(Math.random() * 4000); }
+      const b = bumpAmp * Math.exp(-bumpT / 15) * Math.sin(2 * Math.PI * 140 * bumpT / FS); bumpT++;
+      const g = [move + 0.01 * rnd() + b * 0.7, 0.01 * rnd() + b * 0.5, 1 + 0.01 * rnd() + b * 0.4,
+                 30 * Math.cos(2 * Math.PI * 0.25 * s) + rnd() + b * 40, rnd() + b * 25, rnd()];
+      for (let k = 0; k < 6; k++) out[i * 6 + k] = Math.max(-32768, Math.min(32767, Math.round(g[k] * (k < 3 ? ACC_LSB : GYR_LSB))));
+    }
+    return out;
+  };
+}
+// ==PURE-END==
+
+const $ = id => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+const KEEP_MIN = [10, 30, 60, 120].includes(+qs.get('keep')) ? +qs.get('keep') : 60;
+const demo = qs.has('demo') || location.protocol === 'file:';
+const liveP = makeProcessor(KEEP_MIN * 60 * FS, e => { if (P === liveP) addEventRow(e); });
+let P = liveP, pbDec = null, pbName = '';
+const sm = makeSeqMap();
+let st = { rate: 0, ovf: 0, i2c: 0, rssi: 0, imu: false }, conn = 'connecting';
+let follow = true, viewEnd = 0, viewN = 10 * FS, dirty = true, selEv = null, ov = null, msgUntil = 0;
+$('keep').value = KEEP_MIN;
+
+function msg(t, ms) { $('msg').textContent = t; msgUntil = Date.now() + (ms || 4000); }
+
+function onFrame(s, samples, count) {
+  st = s;
+  if (s.rate > 500 && Math.abs(s.rate - liveP.fs) > 3) liveP.setFs(s.rate);   // measured rate, chip clock is ~1.7% fast
+  if (!count) return;
+  liveP.addFrame({ seq: sm.frame(s.seq, liveP.latest) }, samples, count);
+  if (P === liveP) dirty = true;
+}
+
+async function streamLoop() {
+  let lastUptime = -1;
+  for (;;) {
+    const parse = makeParser(onFrame);
+    try {
+      const t0 = Date.now(), sj = await (await fetch('/status', { cache: 'no-store' })).json(), now = Date.now();
+      let from = null;
+      if (liveP.latest >= 0) {
+        if (sj.uptime_s < lastUptime || liveP.latest + 1 - sm.off > sj.head) {   // board rebooted: its seq restarted
+          from = Math.max(0, sj.head - 2000); sm.off = liveP.latest + 2 - from;
+        } else from = liveP.latest + 1 - sm.off;
+      }
+      lastUptime = sj.uptime_s;
+      if (sj.rate_hz > 500) liveP.setFs(sj.rate_hz);
+      liveP.anchorWall(sj.head + sm.off, (t0 + now) / 2);
+      const r = await fetch('/stream' + (from === null ? '' : '?from=' + from), { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      conn = 'live';
+      const rd = r.body.getReader();
+      for (;;) { const { value, done } = await rd.read(); if (done) break; parse(value); }
+      conn = 'reconnecting';
+    } catch (e) { conn = 'reconnecting (' + e.message + ')'; }
+    await new Promise(res => setTimeout(res, 500));
+  }
+}
+
+function startDemo() {
+  const gen = makeDemo(); let seq = 0; conn = 'DEMO (synthetic data)';
+  liveP.anchorWall(0, Date.now());
+  $('wifiBtn').disabled = true;
+  setInterval(() => { const n = 45, s = gen(n); onFrame({ seq, rate: FS, ovf: 0, i2c: 0, rssi: 0, imu: true }, s, n); seq += n; }, 40);
+}
+
+// ---------- formatting ----------
+function fmtT(t) {
+  const neg = t < 0; t = Math.abs(t);
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return (neg ? '-' : '') + (m ? m + ':' + s.toFixed(2).padStart(5, '0') : s.toFixed(2) + 's');
+}
+function fmtDur(t) { return t >= 120 ? (t / 60).toFixed(t >= 600 ? 0 : 1) + ' min' : t >= 1 ? t.toFixed(t >= 10 ? 0 : 1) + ' s' : (t * 1000).toFixed(0) + ' ms'; }
+function fmtWall(ms) { if (ms === null) return ''; const d = new Date(ms); return d.toTimeString().slice(0, 8) + '.' + String(Math.floor(d.getMilliseconds() / 100)); }
+
+// ---------- bumps list ----------
+function evRow(e) {
+  const d = document.createElement('div'), dur = (e.end - e.start + 1) / P.fs * 1000;
+  d.textContent = fmtT(P.timeOf(e.start)).padEnd(10) + ' ' + fmtWall(P.wallOf(e.start)) + '  ' + e.peak.toFixed(2) + ' g\n' +
+    '  E ' + (e.energy * 1000).toFixed(e.energy < 0.01 ? 2 : 1) + '  Δv ' + (e.dv * 1000).toFixed(0) + ' mm/s  ' +
+    dur.toFixed(0) + ' ms' + (e.freq ? '  ' + e.freq.toFixed(0) + ' Hz' : '');
+  d.onclick = () => {
+    if (e.end < P.oldest()) { msg('that bump is older than the history kept in memory'); return; }
+    selEv = e; setFollow(false);
+    viewN = Math.max(0.5 * P.fs, (e.end - e.start + 1) * 6); viewEnd = e.peakSeq + viewN / 2; dirty = true;
+    document.querySelectorAll('#events .sel').forEach(x => x.classList.remove('sel')); d.classList.add('sel');
+  };
+  e.row = d;
+  return d;
+}
+function markRow(m) {
+  const d = document.createElement('div'), n = P.marks.indexOf(m) + 1;
+  d.className = 'mk';
+  d.textContent = fmtT(P.timeOf(m)).padEnd(10) + ' ' + fmtWall(P.wallOf(m)) + '  MARK ' + n;
+  d.onclick = () => {
+    if (m < P.oldest()) { msg('that mark is older than the history kept in memory'); return; }
+    selEv = null; setFollow(false); viewEnd = m + viewN / 2; dirty = true;
+    document.querySelectorAll('#events .sel').forEach(x => x.classList.remove('sel')); d.classList.add('sel');
+  };
+  return d;
+}
+function listCount() {
+  $('evn').textContent = P.events.length || P.marks.length ? '(' + P.events.length + ' bumps, ' + P.marks.length + ' marks)' : '';
+}
+function addEventRow(e) {
+  const box = $('events');
+  box.prepend(evRow(e));
+  while (box.childElementCount > P.events.length + P.marks.length) box.lastChild.remove();
+  listCount();
+}
+function rebuildEvents() {
+  const box = $('events'), f = document.createDocumentFragment();
+  box.innerHTML = '';
+  for (const it of listItems(P)) f.appendChild(it.type === 'bump' ? evRow(it.ref) : markRow(it.ref));
+  box.appendChild(f);
+  listCount();
+}
+
+// ---------- view control ----------
+function setFollow(on) { follow = on; $('live').classList.toggle('on', on); dirty = true; }
+function clampView() {
+  const lo = P.oldest(), hi = P.latest + 1;
+  viewN = Math.round(Math.min(Math.max(viewN, 0.1 * P.fs), P.cap));
+  if (follow) viewEnd = hi;
+  viewEnd = Math.round(Math.max(Math.min(viewEnd, hi), Math.min(hi, lo + viewN)));
+}
+function zoomAt(fx, f) {
+  const newN = Math.min(Math.max(viewN * f, 0.1 * P.fs), P.cap);
+  if (!follow) { const s = viewEnd - viewN + fx * viewN; viewEnd = s + (1 - fx) * newN; }
+  viewN = newN; dirty = true;
+}
+function pan(frac) { setFollow(false); viewEnd += frac * viewN; clampView(); if (viewEnd >= P.latest + 1 && P === liveP) setFollow(true); }
+
+$('live').onclick = () => setFollow(!follow);
+$('zin').onclick = () => zoomAt(0.5, 0.5);
+$('zout').onclick = () => zoomAt(0.5, 2);
+$('span').onchange = () => {
+  const v = $('span').value;
+  viewN = v === 'all' ? Math.max(P.latest + 1 - P.oldest(), P.fs) : +v * P.fs;
+  if (!follow) viewEnd = Math.max(viewEnd, P.oldest() + viewN);
+  $('span').value = ''; dirty = true;
+};
+$('fc').onchange = () => { P.setFc(+$('fc').value); if (P !== liveP) reloadPlayback(); };
+$('thr').onchange = () => { P.thr = Math.max(0.001, +$('thr').value); if (P !== liveP) reloadPlayback(); dirty = true; };
+$('vlog').onchange = () => { dirty = true; };
+$('auto').onclick = () => {
+  const end = viewEnd, a = Math.max(end - viewN, P.oldest()), step = Math.max(1, Math.floor((end - a) / 200000)), v = [];
+  for (let s = a; s < end; s += step) v.push(P.vib[s % P.cap]);
+  if (!v.length) return;
+  v.sort((x, y) => x - y);
+  P.thr = Math.max(0.02, 4 * v[Math.floor(v.length * 0.99)]); $('thr').value = P.thr.toFixed(3);
+  if (P !== liveP) reloadPlayback();
+  dirty = true;
+};
+function addMark() {
+  const m = P === liveP && follow ? P.latest : Math.round(viewEnd - viewN / 2);
+  P.marks.push(m); P.marks.sort((a, b) => a - b);
+  if (m === P.marks[P.marks.length - 1]) { $('events').prepend(markRow(m)); listCount(); } else rebuildEvents();
+  dirty = true;
+}
+$('mark').onclick = addMark;
+$('clear').onclick = () => { P.events.length = 0; selEv = null; rebuildEvents(); dirty = true; };
+$('keep').onchange = () => { qs.set('keep', $('keep').value); location.search = qs.toString(); };
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || !$('wifi').hidden) return;
+  if (e.key === ' ') { e.preventDefault(); setFollow(!follow); }
+  else if (e.key === 'm') addMark();
+  else if (e.key === 'ArrowLeft') pan(-0.25);
+  else if (e.key === 'ArrowRight') pan(0.25);
+  else if (e.key === '+' || e.key === '=') zoomAt(0.5, 0.5);
+  else if (e.key === '-' || e.key === '_') zoomAt(0.5, 2);
+});
+
+// drag to pan, wheel / trackpad to zoom (vertical) or pan (horizontal), two-finger pinch to zoom
+function attachChart(c) {
+  const pts = new Map(); let drag = null, pinch = null;
+  c.addEventListener('pointerdown', e => {
+    c.setPointerCapture(e.pointerId); pts.set(e.pointerId, e.clientX);
+    if (pts.size === 2) { const xs = [...pts.values()]; pinch = { d: Math.abs(xs[0] - xs[1]) || 1, n: viewN }; drag = null; }
+    else drag = { x: e.clientX, end: viewEnd, moved: false };
+  });
+  c.addEventListener('pointermove', e => {
+    if (!pts.has(e.pointerId)) return;
+    pts.set(e.pointerId, e.clientX);
+    if (pinch && pts.size === 2) {
+      const xs = [...pts.values()], d = Math.abs(xs[0] - xs[1]) || 1;
+      viewN = pinch.n; zoomAt(0.5, pinch.d / d); return;
+    }
+    if (!drag) return;
+    const dx = e.clientX - drag.x;
+    if (!drag.moved && Math.abs(dx) < 3) return;
+    drag.moved = true; setFollow(false);
+    viewEnd = drag.end - dx / c.clientWidth * viewN; clampView(); dirty = true;
+  });
+  const up = e => {
+    pts.delete(e.pointerId);
+    if (pts.size < 2) pinch = null;
+    if (drag && drag.moved && P === liveP && viewEnd >= P.latest + 1) setFollow(true);
+    drag = null;
+  };
+  c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
+  c.addEventListener('wheel', e => {
+    e.preventDefault();
+    const r = c.getBoundingClientRect();
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) { pan(e.deltaX / r.width); dirty = true; return; }
+    zoomAt((e.clientX - r.left) / r.width, Math.exp(e.deltaY * (e.deltaMode ? 0.05 : 0.002)));
+  }, { passive: false });
+}
+['cA', 'cG', 'cV', 'cS'].forEach(id => attachChart($(id)));
+
+(function attachOverview(c) {
+  let grab = null;
+  const seqAt = x => ov ? ov.lo + (x - c.getBoundingClientRect().left) / c.clientWidth * ov.span : 0;
+  c.addEventListener('pointerdown', e => {
+    if (!ov) return;
+    c.setPointerCapture(e.pointerId);
+    const s = seqAt(e.clientX), inView = s >= viewEnd - viewN && s <= viewEnd;
+    setFollow(false);
+    if (!inView) viewEnd = s + viewN / 2;
+    grab = viewEnd - s; clampView(); dirty = true;
+  });
+  c.addEventListener('pointermove', e => { if (grab === null) return; viewEnd = seqAt(e.clientX) + grab; clampView(); dirty = true; });
+  const up = () => { if (grab !== null && P === liveP && viewEnd >= P.latest + 1) setFollow(true); grab = null; };
+  c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
+})($('cO'));
+
+// ---------- drawing ----------
+const DPR = () => devicePixelRatio || 1;
+function setup(c) { const r = DPR(), w = c.clientWidth; if (c.width !== Math.round(w * r)) { c.width = Math.round(w * r); c.height = Math.round(+c.getAttribute('height') * r); } return c.getContext('2d'); }
+function niceStep(r) { const p = Math.pow(10, Math.floor(Math.log10(r))), m = r / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
+const TSTEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+function timeTicks(start, n, want) {
+  const t0 = P.timeOf(start), span = n / P.fs, step = TSTEPS.find(s => s >= span / want) || 3600, out = [];
+  for (let t = Math.ceil(t0 / step) * step; t <= t0 + span; t += step) out.push({ s: P.t0 + t * P.fs, t, step });
+  return out;
+}
+function tickLabel(tk) { return tk.step >= 1 ? fmtT(tk.t).replace(/\.00s?$/, tk.t < 60 ? 's' : '') : fmtT(tk.t); }
+function vlines(g, ticks, start, n, W, H) {
+  g.strokeStyle = '#1c2128';
+  for (const tk of ticks) { const x = (tk.s - start) / n * W; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+}
+
+// Min/max per pixel column, so a single-sample spike is never decimated away.
+function drawLines(c, ks, colors, start, n, log, fixed, ticks) {
+  const g = setup(c), W = c.width, H = c.height;
+  g.clearRect(0, 0, W, H);
+  vlines(g, ticks, start, n, W, H);
+  let lo = Infinity, hi = -Infinity;
+  const cols = ks.map(k => {
+    const mn = new Float32Array(W).fill(NaN), mx = new Float32Array(W).fill(NaN);
+    for (let x = 0; x < W; x++) {
+      const a = start + Math.floor(x * n / W), b = Math.max(a + 1, start + Math.floor((x + 1) * n / W)), r = rangeMinMax(P, k, a, b);
+      if (!r) continue;
+      mn[x] = r[0]; mx[x] = r[1]; if (r[0] < lo) lo = r[0]; if (r[1] > hi) hi = r[1];
+    }
+    return [mn, mx];
+  });
+  if (fixed) { lo = Math.min(lo, fixed[0]); hi = Math.max(hi, fixed[1]); }
+  if (!isFinite(lo) || !isFinite(hi)) { lo = log ? 0.001 : -1; hi = 1; }
+  let y, gridVals;
+  if (log) {
+    hi = Math.max(hi * 1.3, 0.01); lo = Math.max(lo / 1.3, hi / 1e4, 1e-4);
+    y = makeYScale(lo, hi, H, true); gridVals = logTicks(lo, hi);
+  } else {
+    const pad = (hi - lo) * 0.08 || 0.1; lo -= pad; hi += pad;
+    y = makeYScale(lo, hi, H, false);
+    const step = niceStep((hi - lo) / 4); gridVals = [];
+    for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) gridVals.push(v);
+  }
+  g.strokeStyle = '#252b33'; g.fillStyle = '#7d8793'; g.font = 10 * DPR() + 'px monospace';
+  for (const v of gridVals) { g.beginPath(); g.moveTo(0, y(v)); g.lineTo(W, y(v)); g.stroke(); g.fillText(String(+v.toPrecision(3)), W - 50 * DPR(), y(v) - 2); }
+  cols.forEach(([mn, mx], k) => {
+    g.strokeStyle = colors[k]; g.beginPath(); let started = false;
+    for (let x = 0; x < W; x++) { if (isNaN(mn[x])) { started = false; continue; } if (!started) { g.moveTo(x, y(mn[x])); started = true; } else g.lineTo(x, y(mn[x])); g.lineTo(x, y(mx[x])); }
+    g.stroke();
+  });
+  return { g, W, H, y, start, n };
+}
+
+function drawOverlays(o) {
+  const x = s => (s - o.start) / o.n * o.W, end = o.start + o.n;
+  o.g.globalAlpha = 0.25; o.g.fillStyle = '#ff4d4d';
+  for (const e of P.events) if (e.end >= o.start && e.start <= end) o.g.fillRect(x(e.start), 0, Math.max(2, x(e.end) - x(e.start)), o.H);
+  o.g.globalAlpha = 1;
+  if (selEv && selEv.end >= o.start && selEv.start <= end) { o.g.strokeStyle = '#ff4d4d'; o.g.strokeRect(x(selEv.start), 0.5, Math.max(2, x(selEv.end) - x(selEv.start)), o.H - 1); }
+  o.g.strokeStyle = '#4da3ff';
+  for (const m of P.marks) if (m >= o.start && m <= end) { o.g.beginPath(); o.g.moveTo(x(m), 0); o.g.lineTo(x(m), o.H); o.g.stroke(); }
+}
+
+function drawSpec(c, start, n, ticks) {
+  const g = setup(c), W = c.width, H = c.height, img = g.createImageData(W, NBIN), cols = new Uint8Array(W * NBIN), ok = new Uint8Array(W);
+  const tmp = new Uint8Array(NBIN), q0 = Math.max(1, Math.ceil(P.fc * NFFT / P.fs)), oldest = P.oldest();
+  let max = 0;
+  for (let x = 0; x < W; x++) {
+    const s0 = start + x * n / W, s1 = start + (x + 1) * n / W;
+    if (s1 < oldest || s0 > P.latest) continue;
+    const c0 = Math.floor(s0 / HOP), c1 = Math.max(c0 + 1, Math.floor(s1 / HOP));
+    if (!specMax(P, c0, c1, tmp)) continue;
+    ok[x] = 1; cols.set(tmp, x * NBIN);
+    for (let q = q0; q < NBIN; q++) if (tmp[q] > max) max = tmp[q];
+  }
+  for (let x = 0; x < W; x++) for (let q = 0; q < NBIN; q++) {
+    const p = 4 * ((NBIN - 1 - q) * W + x), t = ok[x] ? Math.max(0, Math.min(1, (cols[x * NBIN + q] - (max - 60)) / 60)) : 0;
+    img.data[p] = 255 * Math.min(1, t * 2); img.data[p + 1] = 255 * Math.max(0, t * 2 - 1); img.data[p + 2] = 80 * (1 - t) * ok[x]; img.data[p + 3] = 255;
+  }
+  const off = drawSpec.off || (drawSpec.off = document.createElement('canvas'));
+  off.width = W; off.height = NBIN; off.getContext('2d').putImageData(img, 0, 0);
+  g.imageSmoothingEnabled = false; g.drawImage(off, 0, 0, W, H);
+  g.fillStyle = '#d8dde3'; g.font = 10 * DPR() + 'px monospace';
+  for (const f of [100, 200, 300, 400, 500]) g.fillText(f + ' Hz', 4, H - f / (P.fs / 2) * H + 4);
+  g.fillStyle = '#9aa4af';
+  for (const tk of ticks) { const x = (tk.s - start) / n * W; g.fillText(tickLabel(tk), x + 3, H - 3); }
+}
+
+function drawOverview(c) {
+  const g = setup(c), W = c.width, H = c.height, lo = P.oldest(), hi = P.latest + 1, span = Math.max(hi - lo, P.fs);
+  g.clearRect(0, 0, W, H);
+  ov = { lo, span };
+  const top = new Float32Array(W).fill(NaN);
+  let mx = P.thr * 2;
+  for (let x = 0; x < W; x++) {
+    const r = rangeMinMax(P, 6, lo + Math.floor(x * span / W), lo + Math.floor((x + 1) * span / W) + 1);
+    if (r) { top[x] = r[1]; if (r[1] > mx) mx = r[1]; }
+  }
+  const y = makeYScale(1e-3, mx, H - 12 * DPR(), true);
+  g.fillStyle = '#4a5562';
+  for (let x = 0; x < W; x++) if (!isNaN(top[x])) g.fillRect(x, y(top[x]), 1, H - 12 * DPR() - y(top[x]));
+  g.strokeStyle = '#ffb84d'; g.globalAlpha = 0.5; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(0, y(P.thr)); g.lineTo(W, y(P.thr)); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+  const X = s => (s - lo) / span * W;
+  g.fillStyle = '#ff4d4d'; for (const e of P.events) if (e.end >= lo) g.fillRect(X(e.start), 0, Math.max(1, X(e.end) - X(e.start)), 5 * DPR());
+  g.fillStyle = '#4da3ff'; for (const m of P.marks) if (m >= lo) g.fillRect(X(m), 0, 1, H);
+  const x0 = X(viewEnd - viewN), x1 = X(viewEnd);
+  g.fillStyle = 'rgba(77,163,255,0.18)'; g.fillRect(x0, 0, Math.max(2, x1 - x0), H);
+  g.strokeStyle = '#4da3ff'; g.strokeRect(x0 + 0.5, 0.5, Math.max(2, x1 - x0) - 1, H - 1);
+  g.fillStyle = '#9aa4af'; g.font = 10 * DPR() + 'px monospace';
+  for (const tk of timeTicks(lo, span, 8)) { const x = X(tk.s); g.fillRect(x, H - 12 * DPR(), 1, 3 * DPR()); g.fillText(tickLabel(tk), x + 2, H - 2); }
+}
+
+function draw() {
+  clampView();
+  const n = viewN, start = viewEnd - n, C = ['#ff6b6b', '#6bff8f', '#6bb5ff'], ticks = timeTicks(start, n, 8);
+  drawOverlays(drawLines($('cA'), [0, 1, 2], C, start, n, false, null, ticks));
+  drawOverlays(drawLines($('cG'), [3, 4, 5], C, start, n, false, null, ticks));
+  const v = drawLines($('cV'), [6], ['#e8e8e8'], start, n, $('vlog').checked, [0, P.thr * 1.2], ticks);
+  v.g.strokeStyle = '#ffb84d'; v.g.setLineDash([6, 4]); v.g.beginPath(); v.g.moveTo(0, v.y(P.thr)); v.g.lineTo(v.W, v.y(P.thr)); v.g.stroke(); v.g.setLineDash([]);
+  drawOverlays(v);
+  drawSpec($('cS'), start, n, ticks);
+  drawOverview($('cO'));
+  $('spanTxt').textContent = fmtDur(n / P.fs);
+}
+
+let lastDraw = 0;
+function frame() {
+  const t0 = performance.now();
+  if (P.latest >= 0 && (dirty || t0 - lastDraw > 500)) { draw(); lastDraw = t0; dirty = false; }
+  const held = (liveP.latest + 1 - liveP.oldest()) / liveP.fs;
+  $('status').textContent = (P === liveP ? conn : 'playback') + (P === liveP && !st.imu && !demo ? '  IMU NOT FOUND' : '') +
+    '  rate ' + st.rate + ' Hz  fifo-ovf ' + st.ovf + '  i2c-err ' + st.i2c + (st.rssi ? '  rssi ' + st.rssi + ' dBm' : '') +
+    '  gaps ' + liveP.gaps + '  history ' + fmtT(held) + ' of ' + KEEP_MIN + ' min' + (follow ? '' : '  (not following)');
+  if (msgUntil && Date.now() > msgUntil) { $('msg').textContent = ''; msgUntil = 0; }
+  const cost = performance.now() - t0;
+  setTimeout(() => requestAnimationFrame(frame), Math.max(33, cost * 2));   // back off if drawing gets expensive
+}
+
+// ---------- save / open / export ----------
+function download(parts, name, type) {
+  const url = URL.createObjectURL(new Blob(parts, { type })), a = document.createElement('a');
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+function stamp() { const d = new Date(), p = x => String(x).padStart(2, '0'); return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()); }
+$('save').onclick = () => {
+  if (P.latest < 0) { msg('nothing to save yet'); return; }
+  const parts = encodeSession(P, { savedAt: new Date().toISOString(), source: P === liveP ? (demo ? 'demo' : location.host) : pbName });
+  download(parts, 'imubump-' + stamp() + '.imub', 'application/octet-stream');
+  msg('saved ' + fmtT((P.latest + 1 - P.oldest()) / P.fs) + ' of data');
+};
+$('csve').onclick = () => download([eventsCsv(P)], 'imubump-bumps-' + stamp() + '.csv', 'text/csv');
+$('csvv').onclick = () => {
+  if (viewN > 60 * 15 * P.fs) { msg('view is too wide for CSV (over 15 min); zoom in, or use save'); return; }
+  download([samplesCsv(P, Math.round(viewEnd - viewN), Math.round(viewEnd))], 'imubump-view-' + stamp() + '.csv', 'text/csv');
+};
+$('open').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  const f = $('file').files[0]; $('file').value = '';
+  if (!f) return;
+  try {
+    msg('reading ' + f.name, 60000);
+    pbDec = decodeSession(await f.arrayBuffer()); pbName = f.name;
+    $('thr').value = pbDec.meta.thr; $('fc').value = pbDec.meta.fc;
+    await reloadPlayback(true);
+  } catch (e) { msg('could not open ' + f.name + ': ' + e.message, 8000); }
+};
+let replayGen = 0;
+async function reloadPlayback(first) {
+  const my = ++replayGen, pb = makeProcessor(Math.max(sessionSpan(pbDec), BLK), null);
+  const over = first ? null : { thr: +$('thr').value, fc: +$('fc').value };
+  for (const p of replaySteps(pbDec, pb, 200000, over)) {
+    msg('processing ' + Math.round(p * 100) + '%', 60000);
+    await new Promise(r => setTimeout(r));
+    if (my !== replayGen) return;                     // superseded by a newer change
+  }
+  const keepView = !first && P !== liveP;
+  P = pb; selEv = null;
+  $('pbbar').hidden = false; $('pbName').textContent = pbName;
+  setFollow(false);
+  if (!keepView) { viewN = pb.latest + 1 - pb.oldest(); viewEnd = pb.latest + 1; }
+  rebuildEvents(); msg(pbName + ': ' + fmtT(sessionSpan(pbDec) / pb.fs) + ', ' + pb.events.length + ' bumps');
+}
+$('pbClose').onclick = () => {
+  replayGen++; P = liveP; pbDec = null; selEv = null;
+  $('pbbar').hidden = true; $('thr').value = liveP.thr; $('fc').value = liveP.fc;
+  viewN = 10 * P.fs; setFollow(true); rebuildEvents();
+};
+
+// ---------- WiFi panel ----------
+const STA_DETAIL = { 1: 'network not found', 4: 'connection refused (wrong password?)', 6: 'no answer (wrong password, or out of range?)' };
+let wTimer = null;
+async function wRefresh() {
+  try {
+    const j = await (await fetch('/status', { cache: 'no-store' })).json();
+    let t = 'Access point  "' + j.ap_ssid + '"  http://' + j.ap_ip + '/   (' + j.ap_clients + ' connected)\n';
+    if (j.sta_state === 'off') t += 'Network       none saved';
+    else {
+      t += 'Network       "' + j.sta_ssid + '"  ' + j.sta_state;
+      if (j.sta_ip) t += '  http://' + j.sta_ip + '/  or  http://' + j.hostname + '.local/  rssi ' + j.rssi + ' dBm';
+      if (j.sta_state === 'failed') t += '  (' + (STA_DETAIL[j.sta_detail] || 'status ' + j.sta_detail) + ')';
+    }
+    $('wState').textContent = t;
+  } catch (e) { $('wState').textContent = 'cannot reach the board: ' + e.message; }
+}
+$('wifiBtn').onclick = () => { $('wifi').hidden = false; wRefresh(); wTimer = setInterval(wRefresh, 1500); };
+$('wClose').onclick = () => { $('wifi').hidden = true; clearInterval(wTimer); };
+$('wifi').onclick = e => { if (e.target === $('wifi')) $('wClose').onclick(); };
+$('wShow').onchange = () => { $('wPass').type = $('wShow').checked ? 'text' : 'password'; };
+$('wScan').onclick = async () => {
+  $('wScan').disabled = true; $('wScanMsg').textContent = 'scanning (the stream may pause for a moment)...'; $('wNets').innerHTML = '';
+  try {
+    let j = await (await fetch('/scan?start=1', { cache: 'no-store', headers: { 'X-Imubump': '1' } })).json();
+    for (let i = 0; i < 30 && j.state === 'scanning'; i++) {
+      await new Promise(r => setTimeout(r, 700));
+      j = await (await fetch('/scan', { cache: 'no-store' })).json();
+    }
+    const best = new Map();
+    for (const n of j.nets || []) if (!best.has(n.ssid) || best.get(n.ssid).rssi < n.rssi) best.set(n.ssid, n);
+    const nets = [...best.values()].sort((a, b) => b.rssi - a.rssi);
+    $('wScanMsg').textContent = nets.length ? nets.length + ' networks' : 'nothing found';
+    for (const n of nets) {
+      const d = document.createElement('div'), bad = n.auth === 'enterprise' || n.auth === 'wep';
+      d.textContent = (String(n.rssi).padStart(4) + ' dBm  ch ' + String(n.ch).padEnd(3) + (n.auth === 'open' ? 'open  ' : '      ') + n.ssid +
+        (bad ? '   (' + n.auth + ': not supported)' : ''));
+      if (bad) d.className = 'no'; else d.onclick = () => { $('wSsid').value = n.ssid; $('wPass').value = ''; $('wPass').focus(); };
+      $('wNets').appendChild(d);
+    }
+  } catch (e) { $('wScanMsg').textContent = 'scan failed: ' + e.message; }
+  $('wScan').disabled = false;
+};
+async function wPost(ssid, pass) {
+  try {
+    const r = await fetch('/wifi', { method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-Imubump': '1' }, body: new URLSearchParams({ ssid, pass }).toString() });
+    const j = await r.json();
+    $('wMsg').textContent = j.ok ? (ssid ? 'saved; joining "' + ssid + '" (up to 30 s). Status above.' : 'forgotten; access point only.') : 'refused: ' + j.error;
+  } catch (e) { $('wMsg').textContent = 'failed: ' + e.message; }
+}
+$('wJoin').onclick = () => { const s = $('wSsid').value; if (!s) { $('wMsg').textContent = 'pick or type a network'; return; } wPost(s, $('wPass').value); $('wPass').value = ''; };
+$('wForget').onclick = () => wPost('', '');
+
+if (demo) startDemo(); else streamLoop();
+requestAnimationFrame(frame);
+</script></body></html>

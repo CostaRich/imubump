@@ -1,0 +1,6 @@
+include/secrets.h
+src/index_html.h
+.pio/
+private/
+reviews/
+.claude/

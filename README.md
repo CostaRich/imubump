@@ -124,13 +124,17 @@ password is a constant in the source) or on a network it has joined.
 - The WiFi endpoints require a custom header. That stops other web pages in your browser from
   reconfiguring it, but it does nothing against someone who deliberately sends requests to it.
 - The saved WiFi password is stored unencrypted in flash.
+- The sensor picks up voice-band vibration: humming or talking near it shows on the spectrogram.
+  A saved session can therefore hold a rough recording of nearby sound. Bear that in mind
+  before sharing session files.
 - Before leaving it on a shared network, change `AP_PASS` in `src/main.cpp`, and
   don't save credentials you care about.
 
 ## Build and flash
 
-Needs PlatformIO (pioarduino espressif32 platform, Arduino-ESP32 3.x). Board profile
-`esp32-s3-devkitc1-n16r8`.
+Needs PlatformIO. `platformio.ini` pins the pioarduino espressif32 platform release 55.03.37
+(Arduino-ESP32 3.3.7); the first build downloads it. The official registry `espressif32` platform
+is Arduino 2.x and will not build this. Board profile `esp32-s3-devkitc1-n16r8`.
 
     pio run -t upload
     pio device monitor
@@ -218,5 +222,12 @@ no internet):
   force, the session save/load round trip, board-reboot handling, and the list of bumps and
   marks.
 - `test/native/test_web_util.cpp` covers the firmware's form, JSON and password helpers.
-- The IMU and WiFi code run only on the board. They are checked with the serial log and
-  `/status`.
+- The IMU and WiFi code run only on the board. They are checked with the serial log, `/status`,
+  and a soak test against a running board:
+
+      node tools/soak.js --minutes 60          # close other viewers first, or add --streams 1
+
+  It runs two streams plus a 90 s CSV pull every 5 minutes. It fails on a board reset, a
+  sequence gap, a stalled stream, or rising overflow, I2C error or skip counters.
+- `pio run -e s3-wdt-test` builds a test firmware with `GET /hang`, which proves the task
+  watchdog reboots a stuck server. Never leave a board running it.

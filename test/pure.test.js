@@ -2,7 +2,7 @@
 const fs = require('fs'), assert = require('assert');
 const html = fs.readFileSync(__dirname + '/../web/index.html', 'utf8');
 const pure = html.split('// ==PURE-BEGIN==')[1].split('// ==PURE-END==')[0];
-const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, BLK, HOP, NBIN};')();
+const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, missingSamples, BLK, HOP, NBIN};')();
 
 // 1. Parser: build a frame exactly as the firmware does (LE header, BE samples), split it across chunks.
 function frame(seq, samples) {
@@ -47,7 +47,8 @@ const pk = spec.indexOf(Math.max(...spec.slice(2)));
 assert.ok(pk >= 16 && pk <= 20, 'spectrogram peak bin ' + pk); console.log('spectrogram ok: peak bin', pk, '=', (pk * 1000 / 128).toFixed(0), 'Hz');
 
 // 5. Demo generator produces in-range data and periodic bumps.
-const gen = M.makeDemo(), d = gen(10000), P2 = M.makeProcessor(60000);
+let seed = 12345; const lcg = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;   // repeatable
+const gen = M.makeDemo(lcg), d = gen(10000), P2 = M.makeProcessor(60000);
 let n2 = 0; P2.addFrame = P2.addFrame; P2.thr = 0.3;
 P2.addFrame({ seq: 0 }, d, 10000);
 assert.ok(P2.events.length >= 1, 'demo bumps ' + P2.events.length); console.log('demo ok:', P2.events.length, 'bumps in 10 s');
@@ -111,7 +112,7 @@ function concat(parts) {
   return outb.buffer;
 }
 const PS = M.makeProcessor(30000); PS.thr = 0.3; PS.setFc(20); PS.anchorWall(0, 1.7e12); PS.marks.push(1234);
-const genS = M.makeDemo(), dS = genS(12000);
+seed = 777; const genS = M.makeDemo(lcg), dS = genS(12000);
 PS.addFrame({ seq: 0 }, dS.subarray(0, 6000 * 6), 6000);
 PS.addFrame({ seq: 6500 }, dS.subarray(6000 * 6), 6000);        // 500-sample gap
 assert.deepStrictEqual(M.sessionSegments(PS), [[0, 6000], [6500, 6000]]);
@@ -153,3 +154,7 @@ console.log('scale + csv ok');
 const PLI = { events: [{ start: 100 }, { start: 500 }], marks: [50, 300, 900] };
 assert.deepStrictEqual(M.listItems(PLI).map(i => i.type[0] + i.seq), ['m900', 'b500', 'm300', 'b100', 'm50']);
 console.log('list merge ok');
+
+// 14. Lost-sample accounting for the status line.
+assert.strictEqual(M.missingSamples(PS), 500); assert.strictEqual(M.missingSamples(PR), 1);
+console.log('missing samples ok');

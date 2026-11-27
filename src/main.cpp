@@ -23,6 +23,15 @@
 #include <Preferences.h>
 #include <atomic>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
+#include <lwip/sockets.h>
+#include <errno.h>
+
+// The watchdog subscriptions below assume the core starts the task watchdog with a timeout of at
+// least 5 s (Arduino-ESP32 3.x default). Fail the build if a different sdkconfig changes that.
+#if !CONFIG_ESP_TASK_WDT_INIT || CONFIG_ESP_TASK_WDT_TIMEOUT_S < 5
+#error "imubump expects the task watchdog enabled with a timeout of 5 s or more"
+#endif
 #include "secrets.h"
 #include "index_html.h"
 #include "web_util.h"
@@ -69,6 +78,9 @@ static uint8_t g_who = 0;
 static volatile bool g_imu_ok = false;
 static std::atomic<uint16_t> g_overflows{0}, g_i2c_err{0}, g_rate{0};   // written by the IMU task only
 static std::atomic<int> g_streams{0};
+static std::atomic<uint32_t> g_skipped{0};   // records stream readers skipped because the ring overwrote them
+static const char *g_resetReason = "unknown";
+static bool g_resetFault = false;              // last reset was a crash, watchdog or power problem
 
 // ---------- I2C helpers ----------
 static uint8_t g_bank = 0xFF;
@@ -142,9 +154,11 @@ static bool imuInit() {
 
 // ---------- IMU task: drain FIFO into the ring, core 1 ----------
 static void imuTask(void *) {
+  esp_task_wdt_add(nullptr);                // a hung IMU loop reboots the board (5 s) instead of going quiet
   uint8_t chunk[10 * REC];
   uint32_t consecErr = 0, rateCount = 0, rateT0 = millis();
   for (;;) {
+    esp_task_wdt_reset();
     if (!g_imu_ok) {
       Wire.end();
       Wire.begin(PIN_SDA, PIN_SCL, I2C_HZ);
@@ -167,11 +181,12 @@ static void imuTask(void *) {
         Serial.printf("No IMU at 0x68/0x69 on SDA=GPIO%d SCL=GPIO%d. I2C scan:", PIN_SDA, PIN_SCL);
         int found = 0;
         for (uint8_t a = 1; a < 127; a++) {
+          esp_task_wdt_reset();             // each missing address can take a bus timeout
           Wire.beginTransmission(a);
           if (Wire.endTransmission() == 0) { Serial.printf(" 0x%02X", a); found++; }
         }
         Serial.println(found ? "" : " nothing answers (check 3V3, GND, and that SDA/SCL are not swapped)");
-        vTaskDelay(pdMS_TO_TICKS(2000));
+        for (int i = 0; i < 4; i++) { esp_task_wdt_reset(); vTaskDelay(pdMS_TO_TICKS(500)); }
         continue;
       }
     }
@@ -220,11 +235,28 @@ static void imuTask(void *) {
 // ---------- tiny HTTP server, core 0 ----------
 static WiFiServer server(80);
 
-static bool writeAll(WiFiClient &c, const uint8_t *b, size_t n) {
+// Sends all of b without ever blocking long: waits for the socket in 200 ms slices, sends with
+// MSG_DONTWAIT, and gives up if the client accepts nothing for 3 s. WiFiClient::write() itself can
+// block ~10 s on a stalled client (10 x 1 s select retries), which would trip the 5 s task watchdog.
+// feedWdt: true only on tasks subscribed to the watchdog (the server task).
+static bool writeAll(WiFiClient &c, const uint8_t *b, size_t n, bool feedWdt = true) {
+  uint32_t lastProgress = millis();
   while (n) {
-    size_t w = c.write(b, n > 1436 ? 1436 : n);
-    if (w == 0) return false;
-    b += w; n -= w;
+    if (feedWdt) esp_task_wdt_reset();
+    int fd = c.fd();
+    if (fd < 0) return false;
+    fd_set ws;
+    FD_ZERO(&ws);
+    FD_SET(fd, &ws);
+    struct timeval tv = {0, 200000};
+    int r = select(fd + 1, nullptr, &ws, nullptr, &tv);
+    if (r < 0) return false;
+    if (r > 0) {
+      int sent = send(fd, b, n > 1436 ? 1436 : n, MSG_DONTWAIT);
+      if (sent > 0) { b += sent; n -= sent; lastProgress = millis(); continue; }
+      if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+    }
+    if (millis() - lastProgress > 3000) return false;   // client stopped reading
   }
   return true;
 }
@@ -243,6 +275,9 @@ static void fillHeader(uint8_t *b, uint16_t count, uint32_t seq) {
   memcpy(b + 8, &ovf, 2); memcpy(b + 10, &ie, 2); b[12] = (uint8_t)rssi; b[13] = flags; memcpy(b + 14, &rate, 2);
 }
 
+// Oldest record a reader may still take for a given head: the ring minus the SAFE margin.
+static inline uint32_t oldestRetained(uint32_t head) { return head > g_cap - SAFE ? head - (g_cap - SAFE) : 0; }
+
 struct StreamArgs { WiFiClient client; uint32_t from; bool hasFrom; };
 
 static void streamTask(void *arg) {
@@ -255,17 +290,21 @@ static void streamTask(void *arg) {
   uint32_t head = g_head.load(std::memory_order_acquire);
   uint32_t r = a->hasFrom ? a->from : (head > BACKFILL ? head - BACKFILL : 0);
   uint32_t lastSend = 0;
+  {   // a resume point that is already overwritten is normal after a long disconnect; the client sees the gap
+    uint32_t oldest = oldestRetained(head);
+    if ((int32_t)(r - oldest) < 0) r = oldest;
+  }
   while (buf && c.connected()) {
     head = g_head.load(std::memory_order_acquire);
-    uint32_t oldest = head > g_cap - SAFE ? head - (g_cap - SAFE) : 0;
-    if ((int32_t)(r - oldest) < 0) r = oldest;                   // asked for data already overwritten
+    uint32_t oldest = oldestRetained(head);
+    if ((int32_t)(r - oldest) < 0) { g_skipped += oldest - r; r = oldest; }   // this reader fell behind mid-stream
     if ((int32_t)(head - r) < 0) r = head;                       // asked for the future (device rebooted)
     uint32_t avail = head - r;
     uint32_t now = millis();
     if (avail == 0 || (avail < 20 && now - lastSend < 20)) {
       if (now - lastSend > 500) {                                // keepalive with status
         fillHeader(buf, 0, r);
-        if (!writeAll(c, buf, FRAME_HDR)) break;
+        if (!writeAll(c, buf, FRAME_HDR, false)) break;
         lastSend = now;
       }
       vTaskDelay(pdMS_TO_TICKS(5));
@@ -274,7 +313,7 @@ static void streamTask(void *arg) {
     uint16_t n = avail > MAXF ? MAXF : avail;
     fillHeader(buf, n, r);
     for (uint16_t i = 0; i < n; i++) memcpy(buf + FRAME_HDR + i * REC, g_ring + ((r + i) % g_cap) * REC, REC);
-    if (!writeAll(c, buf, FRAME_HDR + n * REC)) break;
+    if (!writeAll(c, buf, FRAME_HDR + n * REC, false)) break;
     r += n;
     lastSend = now;
     vTaskDelay(1);                          // a backfill sends frames back to back; yield so the task watchdog stays fed
@@ -305,7 +344,7 @@ static void serveCsv(WiFiClient &c, long secs) {
   for (uint32_t s = start; s < head; s++) {
     if ((s & 255) == 0) {                   // still ahead of the overwrite point?
       uint32_t h = g_head.load(std::memory_order_acquire);
-      uint32_t oldest = h > g_cap - SAFE ? h - (g_cap - SAFE) : 0;
+      uint32_t oldest = oldestRetained(h);
       if ((int32_t)(s - oldest) < 0) {
         len += snprintf(out + len, sizeof(out) - len, "# truncated: download too slow, ring buffer overwrote the rest\n");
         break;
@@ -320,7 +359,8 @@ static void serveCsv(WiFiClient &c, long secs) {
     if (len > sizeof(out) - 100) {
       if (!writeAll(c, (uint8_t *)out, len)) return;
       len = 0;
-      vTaskDelay(1);                        // formatting 100k rows is seconds of CPU: let core 0's idle task run (task watchdog)
+      vTaskDelay(1);                        // formatting 100k rows is seconds of CPU: let core 0's idle task run
+      esp_task_wdt_reset();                 // and an export legitimately outlasts the 5 s watchdog
     }
   }
   writeAll(c, (uint8_t *)out, len);
@@ -508,11 +548,13 @@ static void serveStatus(WiFiClient &c) {
            "{\"imu_ok\":%s,\"addr\":%u,\"who_am_i\":%u,\"rate_hz\":%u,\"head\":%lu,\"ring_s\":%lu,\"fifo_overflows\":%u,"
            "\"i2c_errors\":%u,\"streams\":%d,\"rssi\":%d,\"psram\":%s,\"uptime_s\":%lu,"
            "\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\",\"ap_clients\":%u,"
-           "\"sta_state\":\"%s\",\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"sta_detail\":%d,\"hostname\":\"%s\"}",
+           "\"sta_state\":\"%s\",\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"sta_detail\":%d,\"hostname\":\"%s\","
+           "\"reset_reason\":\"%s\",\"reset_fault\":%s,\"stream_skipped\":%lu}",
            g_imu_ok ? "true" : "false", g_addr, g_who, (unsigned)g_rate.load(), (unsigned long)g_head.load(), (unsigned long)(g_cap / RATE_HZ),
            (unsigned)g_overflows.load(), (unsigned)g_i2c_err.load(), g_streams.load(), up ? WiFi.RSSI() : 0, psramFound() ? "true" : "false",
            (unsigned long)(millis() / 1000), AP_SSID, WiFi.softAPIP().toString().c_str(), WiFi.softAPgetStationNum(),
-           STA_NAMES[g_sta], esc, up ? WiFi.localIP().toString().c_str() : "", g_staDetail, HOSTNAME);
+           STA_NAMES[g_sta], esc, up ? WiFi.localIP().toString().c_str() : "", g_staDetail, HOSTNAME,
+           g_resetReason, g_resetFault ? "true" : "false", (unsigned long)g_skipped.load());
   sendText(c, "200 OK", "application/json", js);
 }
 
@@ -532,8 +574,10 @@ static void serveWifiPost(WiFiClient &c, const char *body, bool hasToken) {
 }
 
 static void serverTask(void *) {
+  esp_task_wdt_add(nullptr);                // a hung request loop reboots the board instead of silently refusing every client
   server.begin();
   for (;;) {
+    esp_task_wdt_reset();
     WiFiClient c = server.accept();
     if (!c) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
     // Whole request (line, headers, body) must arrive within 3 s and fit fixed buffers, so a slow or
@@ -589,6 +633,12 @@ static void serverTask(void *) {
       serveCsv(c, secs);
     } else if (path.startsWith("/status")) {
       serveStatus(c);
+#ifdef IMUBUMP_WDT_TEST
+    } else if (path == "/hang") {           // test build only: prove the watchdog catches a stuck server task
+      sendText(c, "200 OK", "text/plain", "hanging\n");
+      c.stop();
+      for (;;) { }
+#endif
     } else if (path.startsWith("/scan")) {
       long st = 0;
       bool start = queryLong(path.c_str(), "start", &st) && st == 1;
@@ -605,9 +655,14 @@ void setup() {
   Serial.begin(115200);
   delay(1500);                              // give the USB CDC port time to enumerate
   static const char *RST[] = {"unknown", "power-on", "external pin", "software", "panic", "interrupt watchdog",
-                              "task watchdog", "other watchdog", "deep sleep", "brownout", "SDIO"};
+                              "task watchdog", "other watchdog", "deep sleep", "brownout", "SDIO", "USB",
+                              "JTAG", "efuse error", "power glitch", "CPU lockup"};   // esp_reset_reason_t order
+  static_assert(sizeof RST / sizeof *RST == ESP_RST_CPU_LOCKUP + 1, "RST[] must match esp_reset_reason_t");
   esp_reset_reason_t why = esp_reset_reason();
-  Serial.printf("\nimubump starting (last reset: %s)\n", (unsigned)why < sizeof RST / sizeof *RST ? RST[why] : "?");
+  g_resetReason = (unsigned)why < sizeof RST / sizeof *RST ? RST[why] : "?";
+  g_resetFault = why == ESP_RST_PANIC || why == ESP_RST_INT_WDT || why == ESP_RST_TASK_WDT || why == ESP_RST_WDT ||
+                 why == ESP_RST_BROWNOUT || why == ESP_RST_EFUSE || why == ESP_RST_PWR_GLITCH || why == ESP_RST_CPU_LOCKUP;
+  Serial.printf("\nimubump starting (last reset: %s)\n", g_resetReason);
   if (psramFound()) {
     g_cap = (uint32_t)(RING_SECONDS * RATE_HZ);   // 1.6 MB
     g_ring = (uint8_t *)ps_malloc((size_t)g_cap * REC);

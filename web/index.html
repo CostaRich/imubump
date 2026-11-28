@@ -369,7 +369,8 @@ function bandEdges(nb, q0, q1) {
 // Feature vectors for samples [a, b) in windows of `win` samples (default 50 ms). Each row:
 //   [startSeq, vibRms_g, lpAx_g, lpAy_g, lpAz_g, band0_dB, band1_dB, ...]
 // vibRms: RMS of the vibration trace over the window. lpA*: mean accel per axis (a low-pass; shows the
-// commanded motion and gravity). band_dB: mean spectrogram power per log-spaced band, above the high-pass.
+// commanded motion and gravity). band_dB: spectrogram power summed over the band's bins (a band total, so wider
+// bands read higher for the same density), averaged over the window's columns; bands start above the high-pass.
 // Windows with missing data (gaps, before the first spectrogram column) are skipped. Spectrogram columns
 // never straddle a gap: after one, the processor computes none until NFFT new samples have arrived.
 function windowFeatures(P, a, b, win, nb) {

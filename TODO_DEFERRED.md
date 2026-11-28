@@ -8,3 +8,4 @@ Each item says what reopens it.
 - [ ] TD-25 Accelerometer calibration (bias, scale, cross-axis) and a recalibration schedule. Reopens when numbers are compared across units.
 - [ ] TD-26 Thermal and environmental limits (enclosure, heat near motors, outdoor use). Reopens before such a mounting.
 - [ ] TD-27 Rate limiting beyond the two-stream cap. Reopens when a non-browser client (script, dashboard) starts polling.
+- [ ] TD-4 Per-device AP password derived from the MAC, printed on serial at boot and shown in the README as how to find it. The constant is kept only as a build flag override. Superseded 2026-11-28 by TD-31: the access point's BSSID comes from the same MAC and is broadcast, so a MAC-derived password can be computed by anyone in range. Does not reopen; closes with TD-31.

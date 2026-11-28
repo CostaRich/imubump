@@ -174,9 +174,22 @@ for (let s = 4200; s < 8000; s++) PF.add(s, 0.2 * Math.sin(2 * Math.PI * 140 * s
 const F = M.windowFeatures(PF, 0, 8000);
 assert.ok(F.rows.length > 100, 'rows ' + F.rows.length);
 assert.ok(F.rows.every(r => r[0] + F.win <= 4000 || r[0] >= 4200), 'no window spans the gap');
+// after the gap there is no spectrogram column until NFFT new samples: first one at seq 4352 (hop-aligned)
+assert.ok(F.rows.every(r => r[0] < 4200 || r[0] + F.win > 4352), 'no row from a window with no spectrogram column after the gap');
 const quiet = F.rows.find(r => r[0] >= 2000), tone = F.rows.find(r => r[0] >= 6000);
 assert.ok(Math.abs(quiet[4] - 1) < 1e-3 && Math.abs(quiet[2]) < 1e-3, 'low-passed accel shows gravity on z');
 assert.ok(tone[1] > 50 * quiet[1] + 0.05, 'vibration RMS rises with the tone: ' + quiet[1] + ' -> ' + tone[1]);
 const bands = tone.slice(5), peak = bands.indexOf(Math.max(...bands));
 assert.ok(F.bandHz[peak] <= 140 && F.bandHz[peak + 1] > 140, 'peak band ' + F.bandHz[peak].toFixed(0) + '-' + F.bandHz[peak + 1].toFixed(0) + ' Hz holds 140 Hz');
 console.log('window features ok:', F.rows.length, 'windows,', bands.length, 'bands, tone peak in', F.bandHz[peak].toFixed(0) + '-' + F.bandHz[peak + 1].toFixed(0), 'Hz');
+// ring wrap: a small processor that has evicted most of its input gives the same features as a large one
+const sigW = s => 0.2 * Math.sin(2 * Math.PI * 140 * s / 1125);
+const PFW = M.makeProcessor(4096), PFB = M.makeProcessor(20000); PFW.thr = PFB.thr = 99;
+for (let s = 0; s < 12000; s++) { PFW.add(s, sigW(s), 0, 1, 0, 0, 0); PFB.add(s, sigW(s), 0, 1, 0, 0, 0); }
+assert.ok(PFW.oldest() > 0, 'small processor wrapped');
+const FFW0 = M.windowFeatures(PFW, 0, 12000);
+assert.ok(FFW0.rows.length > 10 && FFW0.rows[0][0] >= PFW.oldest(), 'rows start at or after oldest(): ' + FFW0.rows[0][0] + ' vs ' + PFW.oldest());
+const FFW = M.windowFeatures(PFW, 9000, 12000), FFB = M.windowFeatures(PFB, 9000, 12000);
+assert.strictEqual(FFW.rows.length, FFB.rows.length);
+assert.deepStrictEqual(FFW.rows, FFB.rows, 'wrapped and unwrapped features match');
+console.log('window features across ring wrap ok:', FFW.rows.length, 'windows');

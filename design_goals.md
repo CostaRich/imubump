@@ -34,35 +34,36 @@ Each goal has a test. A goal without a test is a wish.
 
 ## Operational concerns
 
-Triage of the system-design checklist, 2026-11-26. Trigger: the first network listener, and WiFi
-credentials stored on the device.
+Triage of the system-design checklist. First run 2026-11-26 (trigger: the first network listener, and WiFi
+credentials stored on the device). Re-run 2026-11-28 after a code read-through added TD-28 to TD-34.
+No deferred item's reopen condition has been met.
 
 **Applies now**
-- Watchdog / hang recovery (109): a large CSV export under load already tripped the task watchdog. Fixed with yields.
-  Only the idle task is watched. Mitigation: subscribe the IMU and HTTP tasks to the task watchdog,
-  so a hung task reboots the board instead of going quiet. TD-2.
-- Input validation at the trust boundary (105): anyone on the AP or a joined network can send requests.
-  There's now a 3 s deadline, fixed buffers and strict field decoding. The parse logic lives in `main.cpp` and can't
-  be tested on the host. Mitigation: move it to `web_util.h` and fuzz it there. TD-3.
-- Secrets at rest / weak shared secret (67, 72): the AP password is a constant in public source, and the saved WiFi
-  password sits unencrypted in NVS. Mitigation: a per-device AP password derived from the MAC and printed on serial.
-  NVS encryption deferred (below). TD-4.
-- CSRF / CORS (76, 77): the WiFi endpoints require a custom header; CORS was removed from `/status`. Done; keep it that way.
+- Timeouts (11), new: the page reads the stream with no timeout, so a link that dies without a clean close shows "live"
+  on frozen data, possibly for longer than the 120 s ring. Mitigation: abort after 3 s without a frame (keepalives
+  arrive every 0.5 s), and a 5 s timeout on `/status` fetches. TD-28.
+- Fail-safe when a sensor or link is lost (112), new: a FIFO overflow or IMU re-init loses time but leaves no sequence gap,
+  so the page splices across it and G1 is not met. Mitigation: advance the sequence by the elapsed-time estimate. TD-29.
+- Retries / backoff (12, 13): the page side is done (TD-6). New: a failed station join never retries, so a board that
+  boots before the router stays access-point-only. Mitigation: retry with backoff up to every 10 min. TD-30.
+- Secrets at rest / weak shared secret (67, 72): the AP password is a constant in public source. A MAC-derived password
+  (TD-4) is computable from the broadcast BSSID, so it is replaced by a random one made on first boot and kept in NVS. TD-31.
+  The saved WiFi password sits unencrypted in NVS; encryption is deferred (below).
+- Dependency pinning (107): the platform is pinned (TD-12). New: the CI workflow uses actions by mutable tag
+  (`actions/checkout@v7` and three others). Mitigation: pin each to a commit SHA. TD-34.
+- Input validation at the trust boundary (105): anyone on the AP or a joined network can send requests. There is a 3 s
+  deadline, fixed buffers and strict field decoding, but the parse logic is in `main.cpp` and can't be tested on the
+  host. Mitigation: move it to `web_util.h` and fuzz it there. TD-3.
+- CSRF / CORS (76, 77): the WiFi endpoints require a custom header; CORS was removed from `/status`. Keep it that way.
   New mutating endpoints must use one shared token check. TD-5.
-- Retries / backoff (12, 13): the page reconnects every 500 ms forever. Harmless with one viewer, noisy on a dead link.
-  Mitigation: back off to 5 s. TD-6.
-- Clock skew (96): bump wall times come from one anchor per connection and drift a few s/h. That matters as soon as
-  bumps are matched against another system's logs. Mitigation: re-anchor from `/status` every 30 s. TD-7.
-- Observability (58, 59, 61): counters are in `/status`; the reset reason is only on serial. Mitigation: add the reset reason
-  and the stream-skip count to `/status` and the page. TD-8.
-- Schema versioning (82): `.imub` files have a version; stream frames don't. Mitigation: reserve a flags bit and a
-  version byte before the first format change. TD-9.
-- Testing strategy (102): host tests cover the page and helpers. The firmware runs untested except by hand.
-  Mitigation: a scripted soak test (1 h, two streams, CSV pulls) that asserts no reset and no gaps. TD-10.
-- CI (6): it's a public repo, so contributors need a gate. Mitigation: a GitHub Action that runs both test suites and `pio run`. TD-11.
-- Dependency pinning (107): `platform = espressif32` is unpinned. Mitigation: pin the platform version that's known to work. TD-12.
-- Privacy (106): a 1 kHz accelerometer picks up voice (humming is visible on the spectrogram), so a saved session
-  may contain speech-band vibration. Mitigation: a README note. TD-13.
+- Schema versioning (82): `.imub` files have a version; stream frames don't. Mitigation: reserve a flags bit or a
+  version byte before the first format change. TD-9. The baseline file (TD-1.3) carries a version from the start.
+- Testing strategy (102): host tests cover the page and helpers; the firmware is untested except by hand and the soak
+  script. Mitigation: a full 1 h soak on the committed firmware. TD-10.2. Firmware items coded without a board stay open.
+- Data retention and privacy (106): saved sessions may contain speech-band vibration (README note, TD-13, done). New:
+  closing the tab or changing "keep" discards up to 2 h unsaved with no warning. Mitigation: a prompt. TD-33.
+- Done since the first run: watchdog coverage (109, TD-2), page reconnect backoff (TD-6), clock re-anchor (96, TD-7),
+  reset reason and skip count in `/status` (58, 59, 61, TD-8), CI (6, TD-11).
 
 **Deferred**
 - OTA update and rollback (111): flashing over USB is fine on the bench. Revisit when a unit is mounted somewhere USB can't reach.
@@ -78,6 +79,7 @@ credentials stored on the device.
 - Scaling, CDN, deployment strategies, fleet health, SLOs and tracing (45-57, 60, 62-66): one device, no fleet, no service.
 - IAM, OAuth, JWT, WAF, DDoS, SQLi, SSRF (68-70, 74, 75, 78, 80): no accounts, no SQL, the device makes no outbound requests.
   XSS (79): untrusted strings such as SSIDs are only inserted as text.
-- TLS / encryption in transit (71, 73): WPA2 on the link; certificates on an AP-only device aren't worth it. Revisit with TD-4 if units leave the owner's hands.
+- TLS / encryption in transit (71, 73): WPA2 on the link; certificates on an AP-only device aren't worth it. Revisit with TD-31 if units leave the owner's hands.
 - DR, backups, multi-region, cold starts (83-90): sessions are user-saved files; the device holds only 120 s of RAM.
+- Power loss mid-write (110): the only flash writes are NVS key updates, which are atomic per key.
 - HTTP/2, gRPC, webhooks, DNS beyond mDNS, CLI/script items (97-101, 116-121): plain HTTP/1.1 stream; no CLI.

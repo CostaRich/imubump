@@ -21,7 +21,8 @@ canvas{width:100%;display:block;background:#0c0f12;border:1px solid var(--grid);
 #wifi{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:flex-start;justify-content:center;padding:40px 16px;overflow:auto}
 #wifi[hidden]{display:none}#wifi .box{background:var(--bg);border:1px solid #333b45;border-radius:6px;padding:12px 16px;max-width:460px;width:100%}
 #wifi h3{margin:0 0 8px}#wNets div{padding:3px 4px;cursor:pointer;font-family:ui-monospace,monospace;font-size:12px}#wNets div:hover{background:#1c2128}
-#wNets div.no{color:var(--mut);cursor:default}.mut{color:var(--mut);font-size:12px}#wState{font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap}
+#wNets div.no{color:var(--mut);cursor:default}#viz{margin-bottom:10px}#viz[hidden]{display:none}#cViz{cursor:default}
+#vizTxt{font-family:ui-monospace,monospace;font-size:12px;margin:4px 0;white-space:pre}.mut{color:var(--mut);font-size:12px}#wState{font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap}
 </style></head><body>
 <header><b>imubump</b>
 <span class="grp"><button id="live" class="on" title="follow live data (space)">live</button>
@@ -38,6 +39,7 @@ canvas{width:100%;display:block;background:#0c0f12;border:1px solid var(--grid);
 <input type="file" id="file" accept=".imub" hidden><button id="csvv" title="samples in view, as CSV">csv view</button><button id="csve">csv bumps</button></span>
 <label>keep <select id="keep" title="history kept in this browser tab; changing it reloads the page and clears history">
 <option value="10">10 min</option><option value="30">30 min</option><option value="60">60 min</option><option value="120">120 min</option></select></label>
+<button id="vizBtn" title="show which way the board is pointing as a 3D model (v)">visualize</button>
 <button id="wifiBtn">wifi</button>
 <span id="status">connecting...</span><span id="msg"></span></header>
 <div id="pbbar" hidden>PLAYBACK <b id="pbName"></b> <span class="mut">(threshold and high-pass changes re-run detection on the whole file)</span> <button id="pbClose">back to live</button></div>
@@ -47,8 +49,16 @@ canvas{width:100%;display:block;background:#0c0f12;border:1px solid var(--grid);
 <div class="chart"><span>gyro deg/s <i class="k" style="background:#ff6b6b"></i>x<i class="k" style="background:#6bff8f"></i>y<i class="k" style="background:#6bb5ff"></i>z</span><canvas id="cG" height="150"></canvas></div>
 <div class="chart"><span>vibration: high-passed accel, RMS over 25 samples (g) <i class="k" style="background:var(--thr)"></i>threshold</span><canvas id="cV" height="150"></canvas></div>
 <div class="chart"><span>spectrogram, all axes (max-hold when zoomed out)</span><canvas id="cS" height="150"></canvas></div>
-<p class="mut">Drag a chart to pan, scroll or pinch to zoom, horizontal scroll pans. Keys: space live, arrows pan, + / - zoom, m mark.</p>
-</div><div id="side"><h3>Bumps and marks <span id="evn" class="mut"></span></h3>
+<p class="mut">Drag a chart to pan, scroll or pinch to zoom, horizontal scroll pans. Keys: space live, arrows pan, + / - zoom, m mark, v visualize.</p>
+</div><div id="side"><div id="viz" hidden><h3>Orientation <span id="vizAt" class="mut"></span></h3>
+<canvas id="cViz" height="220"></canvas>
+<div id="vizTxt"></div>
+<div class="grp"><button id="vizLevel" title="hold the board in its normal pose, then press: that pose becomes level and facing forward">level here</button>
+<button id="vizTurn" title="which side of the board is the front: tip the board's front down; if the model rolls instead of dipping its nose, press this">turn 90&deg;</button>
+<select id="vizModel"><option value="buggy">buggy</option><option value="plane">plane</option></select></div>
+<p class="mut">From the gyro, with gravity correcting the tilt. Heading has no compass, so it drifts slowly: press level here to reset it.
+When the view is not following live, this shows the moment at the white line on the charts.</p></div>
+<h3>Bumps and marks <span id="evn" class="mut"></span></h3>
 <p class="mut">E = energy of the high-passed accel over the bump (g&sup2;&middot;ms), &Delta;v = velocity change, Hz = dominant frequency. Click a bump to zoom to it, or a mark (blue) to jump there.</p>
 <div id="events"></div></div></main>
 <div id="wifi" hidden><div class="box"><h3>WiFi</h3><div id="wState">...</div>
@@ -127,7 +137,7 @@ function makeProcessor(capIn, onEvent) {
     spec: new Uint8Array(ncol * NBIN), colTag: new Int32Array(ncol).fill(-1),
     bMin: [0, 1, 2, 3, 4, 5, 6].map(() => new Float32Array(nblk)), bMax: [0, 1, 2, 3, 4, 5, 6].map(() => new Float32Array(nblk)),
     bTag: new Int32Array(nblk).fill(-1), sMax: new Uint8Array(nblk * NBIN), sTag: new Int32Array(nblk).fill(-1),
-    wallSeq: -1, wallMs: 0 };
+    wallSeq: -1, wallMs: 0, att: makeAttitude(), qs: new Float32Array(ncol * 4), qTag: new Int32Array(ncol).fill(-1) };
   const fft = makeFFT(NFFT), hann = new Float32Array(NFFT), re = new Float32Array(NFFT), im = new Float32Array(NFFT);
   for (let i = 0; i < NFFT; i++) hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (NFFT - 1));
   const sq = new Float32Array(RMSN), lpH = [0, 1, 2].map(() => new Float32Array(RMSN));
@@ -161,7 +171,15 @@ function makeProcessor(capIn, onEvent) {
     P.events.push(e); if (P.events.length > MAX_EVENTS) P.events.shift();
     if (onEvent) onEvent(e);
   }
-  function restart() { prev = null; hcount = 0; sq.fill(0); sqsum = 0; sqi = 0; }
+  function restart() { prev = null; hcount = 0; sq.fill(0); sqsum = 0; sqi = 0; P.att.reset(); }
+  // Orientation at seq, from the quaternion stored every HOP samples (the last one at or before seq).
+  P.attAt = function (s) {
+    if (s > P.latest || s < P.oldest()) return null;
+    for (let c = Math.floor(s / HOP), i = 0; i < 8 && c >= 0; c--, i++) {
+      const k = c % ncol; if (P.qTag[k] === c) return [P.qs[k * 4], P.qs[k * 4 + 1], P.qs[k * 4 + 2], P.qs[k * 4 + 3]];
+    }
+    return null;
+  };
 
   // seq must increase; a jump is recorded as a gap and restarts the filters. Returns false if seq went backwards.
   P.add = function (seq, ax, ay, az, gx, gy, gz) {
@@ -190,6 +208,8 @@ function makeProcessor(capIn, onEvent) {
     sqi = (sqi + 1) % RMSN;
     const v = Math.sqrt(Math.max(sqsum, 0) / RMSN);
     P.vib[i] = v;
+    P.att.update(ax, ay, az, gx, gy, gz, 1 / P.fs);
+    if (seq % HOP === 0 && P.att.ready) { const c = seq / HOP, k = c % ncol; P.qs.set(P.att.q, k * 4); P.qTag[k] = c; }
 
     const b = Math.floor(seq / BLK), bi = b % nblk;
     if (P.bTag[bi] !== b) { P.bTag[bi] = b; for (let k = 0; k < 7; k++) { P.bMin[k][bi] = Infinity; P.bMax[k][bi] = -Infinity; } }
@@ -400,6 +420,166 @@ function windowFeatures(P, a, b, win, nb) {
   return { rows, edges, bandHz: edges.map(q => q * P.fs / NFFT), win };
 }
 
+// ---------- attitude: which way the board is pointing, from accel + gyro ----------
+// Quaternions are [w, x, y, z] and map body vectors to world vectors. World and model axes: x forward,
+// y left, z up. The accelerometer at rest reads +1 g along the body's up direction.
+const ATT_KP = 1, ATT_KP_FAST = 10, ATT_FAST_S = 0.5, ATT_LP_HZ = 5;          // accel correction gain (rad/s per unit error)
+const ATT_STILL_DPS = 1, ATT_STILL_G = 0.05, ATT_STILL_S = 1, ATT_BIAS_TAU = 1, ATT_BIAS_MAX = 10;
+const v3sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], v3dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const v3cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const v3norm = a => { const n = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / n, a[1] / n, a[2] / n]; };
+const qmul = (a, b) => [a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+  a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]];
+const qconj = q => [q[0], -q[1], -q[2], -q[3]];
+const qnorm = q => { const n = Math.hypot(q[0], q[1], q[2], q[3]) || 1; return [q[0] / n, q[1] / n, q[2] / n, q[3] / n]; };
+const qaxis = (ax, ang) => { const s = Math.sin(ang / 2); return [Math.cos(ang / 2), ax[0] * s, ax[1] * s, ax[2] * s]; };
+function qrot(q, v) {                         // v + w t + u x t, with t = 2 u x v
+  const u = [q[1], q[2], q[3]], t = v3cross(u, v).map(x => 2 * x), c = v3cross(u, t);
+  return [v[0] + q[0] * t[0] + c[0], v[1] + q[0] * t[1] + c[1], v[2] + q[0] * t[2] + c[2]];
+}
+function qFromTo(a, b) {                      // shortest rotation taking unit vector a onto unit vector b
+  const d = v3dot(a, b);
+  if (d < -0.999999) { const p = v3norm(Math.abs(a[0]) < 0.9 ? v3cross(a, [1, 0, 0]) : v3cross(a, [0, 1, 0])); return [0, p[0], p[1], p[2]]; }
+  const c = v3cross(a, b); return qnorm([1 + d, c[0], c[1], c[2]]);
+}
+const qYaw = q => Math.atan2(2 * (q[0] * q[3] + q[1] * q[2]), 1 - 2 * (q[2] * q[2] + q[3] * q[3]));
+// Degrees. roll > 0: right side down. pitch > 0: nose up. yaw > 0: nose turned left.
+function eulerDeg(q) {
+  const [w, x, y, z] = q, D = 180 / Math.PI;
+  return { roll: Math.atan2(2 * (w * x + y * z), 1 - 2 * (x * x + y * y)) * D,
+           pitch: -Math.asin(Math.max(-1, Math.min(1, 2 * (w * y - z * x)))) * D, yaw: qYaw(q) * D };
+}
+
+// Complementary (Mahony-style) filter. The gyro carries orientation; the accelerometer, low-passed at
+// ATT_LP_HZ, pulls roll and pitch back towards gravity, with less trust the further |a| is from 1 g. The low-pass
+// matters: raw vibration passes through |a| = 1 g while pointing well away from gravity, and the trust weighting
+// alone would rectify it into a false tilt. Sustained linear acceleration (braking, cornering) still leans the
+// estimate, as it does in any accel-referenced tilt. Heading has no absolute reference (no compass), so it drifts with any leftover gyro bias.
+// Gyro bias is learned while the board is still (gyro steady to within ATT_STILL_DPS and |a| within
+// ATT_STILL_G of 1 g, for ATT_STILL_S); a slow steady turn that meets those limits would be mistaken for bias,
+// so biases beyond ATT_BIAS_MAX are not learned.
+function makeAttitude() {
+  const A = { q: [1, 0, 0, 0], bias: [0, 0, 0], ready: false, fast: 0, still: 0 };
+  const gm = [0, 0, 0], lp = [0, 0, 1]; let gv = 4 * ATT_STILL_DPS * ATT_STILL_DPS;   // starts "not still"
+  A.reset = () => { A.fast = ATT_FAST_S; A.still = 0; gv = 4 * ATT_STILL_DPS * ATT_STILL_DPS; };   // after a gap: keep heading, re-settle tilt quickly
+  A.update = function (ax, ay, az, gx, gy, gz, dt) {
+    const an = Math.hypot(ax, ay, az);
+    if (!A.ready) {
+      if (an < 0.5 || an > 1.5) return;
+      A.q = qFromTo([ax / an, ay / an, az / an], [0, 0, 1]); A.ready = true; gm[0] = gx; gm[1] = gy; gm[2] = gz; lp[0] = ax; lp[1] = ay; lp[2] = az; return;
+    }
+    const k = Math.min(1, dt / 0.5), g = [gx, gy, gz];
+    let dev = 0;
+    for (let i = 0; i < 3; i++) { gm[i] += k * (g[i] - gm[i]); dev += (g[i] - gm[i]) * (g[i] - gm[i]); }
+    gv += k * (dev - gv);
+    if (Math.sqrt(gv) < ATT_STILL_DPS && Math.abs(an - 1) < ATT_STILL_G && Math.hypot(gm[0], gm[1], gm[2]) < ATT_BIAS_MAX) A.still += dt; else A.still = 0;
+    if (A.still > ATT_STILL_S) { const kb = Math.min(1, dt / ATT_BIAS_TAU); for (let i = 0; i < 3; i++) A.bias[i] += kb * (gm[i] - A.bias[i]); }
+    const D = Math.PI / 180, w = [(gx - A.bias[0]) * D, (gy - A.bias[1]) * D, (gz - A.bias[2]) * D];
+    const kl = 1 - Math.exp(-2 * Math.PI * ATT_LP_HZ * dt); lp[0] += kl * (ax - lp[0]); lp[1] += kl * (ay - lp[1]); lp[2] += kl * (az - lp[2]);
+    const ln = Math.hypot(lp[0], lp[1], lp[2]), e = Math.abs(ln - 1), trust = e < 0.1 ? 1 : e > 0.3 ? 0 : (0.3 - e) / 0.2;
+    if (trust > 0) {
+      const v = qrot(qconj(A.q), [0, 0, 1]), c = v3cross([lp[0] / ln, lp[1] / ln, lp[2] / ln], v), kp = (A.fast > 0 ? ATT_KP_FAST : ATT_KP) * trust;
+      for (let i = 0; i < 3; i++) w[i] += kp * c[i];
+    }
+    if (A.fast > 0) A.fast -= dt;
+    const dq = qmul(A.q, [0, w[0], w[1], w[2]]);
+    A.q = qnorm([A.q[0] + 0.5 * dt * dq[0], A.q[1] + 0.5 * dt * dq[1], A.q[2] + 0.5 * dt * dq[2], A.q[3] + 0.5 * dt * dq[3]]);
+  };
+  return A;
+}
+
+// The pose the user calls "level, facing forward". up: the body's up vector in that pose (saved with the
+// page, since it depends on how the board is mounted). turn: quarter turns choosing which side of the board
+// is the front. yaw: heading offset, taken from q so the model faces forward when the reference is made.
+function makeRef(q, turn, up) {
+  const u = up || qrot(qconj(q), [0, 0, 1]), tilt = qFromTo(v3norm(u), [0, 0, 1]), tq = qaxis([0, 0, 1], (turn || 0) * Math.PI / 2);
+  return { up: u, turn: turn || 0, tilt, tq, yaw: qYaw(qmul(qmul(q, qconj(tilt)), tq)) };
+}
+// Saved mounting ({up, turn} as JSON) back from storage; null if missing or not usable.
+function parseMount(text) {
+  let j; try { j = JSON.parse(text); } catch (e) { return null; }
+  if (!j || !Array.isArray(j.up) || j.up.length !== 3 || !j.up.every(Number.isFinite) || Math.hypot(...j.up) <= 0.1) return null;
+  return { up: j.up, turn: (((j.turn | 0) % 4) + 4) % 4 };
+}
+function attitudeView(q, ref) { return qmul(qmul(qmul(qaxis([0, 0, 1], -ref.yaw), q), qconj(ref.tilt)), ref.tq); }
+
+// ---------- 3D model: convex parts drawn far to near, back faces skipped ----------
+function centroid(pts) { const c = [0, 0, 0]; for (const p of pts) for (let i = 0; i < 3; i++) c[i] += p[i] / pts.length; return c; }
+function part(polys) {                        // polys: [[points], rgb]; each face is turned to face outwards
+  const c = centroid(polys.flatMap(x => x[0]));
+  return { c, faces: polys.map(([p, col]) => {
+    const fc = centroid(p); let n = v3norm(v3cross(v3sub(p[1], p[0]), v3sub(p[2], p[0])));
+    if (v3dot(n, v3sub(fc, c)) < 0) { p = p.slice().reverse(); n = n.map(x => -x); }
+    return { p, n, c: fc, col };
+  }) };
+}
+function hexa(f, col) {                       // f(sx, sy, sz) for signs -1 / 1 gives the eight corners
+  const q = (...corners) => [corners.map(s => f(...s)), col], m = -1;
+  return part([q([m, m, m], [m, 1, m], [m, 1, 1], [m, m, 1]), q([1, m, m], [1, 1, m], [1, 1, 1], [1, m, 1]),
+    q([m, m, m], [1, m, m], [1, m, 1], [m, m, 1]), q([m, 1, m], [1, 1, m], [1, 1, 1], [m, 1, 1]),
+    q([m, m, m], [1, m, m], [1, 1, m], [m, 1, m]), q([m, m, 1], [1, m, 1], [1, 1, 1], [m, 1, 1])]);
+}
+const box = (cx, cy, cz, hx, hy, hz, col) => hexa((a, b, c) => [cx + a * hx, cy + b * hy, cz + c * hz], col);
+// Tapered along x: the x0 end has half sizes (hy0, hz0), the x1 end (hy1, hz1).
+const taper = (x0, x1, cz, hy0, hz0, hy1, hz1, col) => hexa((a, b, c) => a < 0 ? [x0, b * hy0, cz + c * hz0] : [x1, b * hy1, cz + c * hz1], col);
+// Flat bottom at z0, top sloping from zt0 at x0 to zt1 at x1, half width hy.
+const wedge = (x0, x1, z0, zt0, zt1, hy, col) => hexa((a, b, c) => [a < 0 ? x0 : x1, b * hy, c < 0 ? z0 : a < 0 ? zt0 : zt1], col);
+function wheel(cx, cy, cz, r, hw, tread, cap) {   // axle along y
+  const n = 12, ring = y => Array.from({ length: n }, (_, i) => [cx + r * Math.cos(2 * Math.PI * i / n), y, cz + r * Math.sin(2 * Math.PI * i / n)]);
+  const a = ring(cy - hw), b = ring(cy + hw), polys = [[a, cap], [b, cap]];
+  for (let i = 0; i < n; i++) { const j = (i + 1) % n; polys.push([[a[i], a[j], b[j], b[i]], tread]); }
+  return part(polys);
+}
+// kind 'buggy' or 'plane'. ground: z of the ground grid under the model.
+function buildMesh(kind) {
+  if (kind === 'plane') {
+    const W = [235, 238, 242], B = [70, 130, 210], R = [225, 60, 60], G = [60, 200, 100];
+    return { ground: -0.75, parts: [
+      taper(0.55, 0.95, 0, 0.13, 0.13, 0.05, 0.05, W), box(-0.15, 0, 0, 0.7, 0.13, 0.13, W), taper(-1.0, -0.85, 0.04, 0.04, 0.05, 0.13, 0.13, W),
+      taper(0.95, 1.0, 0, 0.05, 0.05, 0.02, 0.02, R), box(0.3, 0, 0.17, 0.22, 0.08, 0.05, [40, 60, 90]),
+      box(0.05, 0.56, 0, 0.17, 0.43, 0.025, B), box(0.05, -0.56, 0, 0.17, 0.43, 0.025, B),
+      box(0.05, 1.02, 0, 0.17, 0.03, 0.03, R), box(0.05, -1.02, 0, 0.17, 0.03, 0.03, G),     // red left tip, green right, as on aircraft
+      box(-0.85, 0.27, 0.04, 0.09, 0.22, 0.02, B), box(-0.85, -0.27, 0.04, 0.09, 0.22, 0.02, B), box(-0.86, 0, 0.27, 0.1, 0.02, 0.2, B)] };
+  }
+  const O = [235, 140, 40], D = [60, 66, 74], T = [38, 40, 44], H = [150, 156, 164], Y = [255, 230, 120], R = [220, 50, 50];
+  return { ground: -0.36, parts: [
+    box(0, 0, 0, 0.8, 0.38, 0.09, O), wedge(0.1, 0.8, 0.09, 0.17, 0.12, 0.3, O), wedge(-0.45, 0.1, 0.09, 0.4, 0.27, 0.3, D),
+    box(-0.6, 0, 0.18, 0.12, 0.34, 0.09, O),
+    box(0.81, 0.24, 0.02, 0.015, 0.07, 0.04, Y), box(0.81, -0.24, 0.02, 0.015, 0.07, 0.04, Y),
+    box(-0.81, 0.26, 0.02, 0.015, 0.06, 0.03, R), box(-0.81, -0.26, 0.02, 0.015, 0.06, 0.03, R),
+    wheel(0.55, 0.5, -0.1, 0.26, 0.1, T, H), wheel(0.55, -0.5, -0.1, 0.26, 0.1, T, H),
+    wheel(-0.55, 0.5, -0.1, 0.26, 0.1, T, H), wheel(-0.55, -0.5, -0.1, 0.26, 0.1, T, H)] };
+}
+function makeCamera(W, H, pos, target) {
+  const f = v3norm(v3sub(target, pos)), r = v3norm(v3cross(f, [0, 0, 1])), u = v3cross(r, f), F = 1.35 * Math.min(W, 1.5 * H);
+  return { pos, f, project: p => { const d = v3sub(p, pos), zc = Math.max(1e-3, v3dot(d, f)); return [W / 2 + F * v3dot(d, r) / zc, H / 2 - F * v3dot(d, u) / zc]; } };
+}
+const LIGHT = v3norm([0.35, 0.25, 1]);
+// Screen polygons for the mesh turned by q, in drawing order (far parts first): [{pts: [[x, y]...], rgb}].
+function projectMesh(mesh, q, cam) {
+  const parts = mesh.parts.map(pt => ({ pt, d: v3dot(v3sub(qrot(q, pt.c), cam.pos), cam.f) })).sort((a, b) => b.d - a.d), out = [];
+  for (const { pt } of parts) for (const f of pt.faces) {
+    const n = qrot(q, f.n);
+    if (v3dot(n, v3sub(qrot(q, f.c), cam.pos)) >= 0) continue;   // facing away
+    const s = 0.4 + 0.6 * Math.max(0, v3dot(n, LIGHT));
+    out.push({ pts: f.p.map(p => cam.project(qrot(q, p))), rgb: f.col.map(c => Math.round(c * s)) });
+  }
+  return out;
+}
+function hull2d(pts) {                        // convex hull (monotone chain), counter-clockwise
+  const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  if (p.length < 3) return p;
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]), lo = [], up = [];
+  for (const x of p) { while (lo.length >= 2 && cr(lo[lo.length - 2], lo[lo.length - 1], x) <= 0) lo.pop(); lo.push(x); }
+  for (const x of p.reverse()) { while (up.length >= 2 && cr(up[up.length - 2], up[up.length - 1], x) <= 0) up.pop(); up.push(x); }
+  return lo.slice(0, -1).concat(up.slice(0, -1));
+}
+// Shadow of the turned mesh straight down on the ground, as a world-space polygon.
+function meshShadow(mesh, q) {
+  const xy = mesh.parts.flatMap(pt => pt.faces.flatMap(f => f.p.map(p => qrot(q, p)))).map(p => [p[0], p[1]]);
+  return hull2d(xy).map(([x, y]) => [x, y, mesh.ground]);
+}
+
 // Bumps and marks merged for the side list, newest first.
 function listItems(P) {
   const items = P.events.map(e => ({ type: 'bump', seq: e.start, ref: e })).concat(P.marks.map(m => ({ type: 'mark', seq: m, ref: m })));
@@ -435,9 +615,10 @@ function makeDemo(random) {
     const out = new Int16Array(n * 6);
     for (let i = 0; i < n; i++, t++) {
       const s = t / FS, move = 0.15 * Math.sin(2 * Math.PI * 0.25 * s);
+      const roll = 30 / (2 * Math.PI * 0.25) * Math.PI / 180 * Math.sin(2 * Math.PI * 0.25 * s);   // the roll the gyro x line below integrates to
       if (t === bumpAt) { bumpAmp = 0.5 + rand() * 2.5; bumpT = 0; bumpAt = t + 2000 + Math.floor(rand() * 4000); }
       const b = bumpAmp * Math.exp(-bumpT / 15) * Math.sin(2 * Math.PI * 140 * bumpT / FS); bumpT++;
-      const g = [move + 0.01 * rnd() + b * 0.7, 0.01 * rnd() + b * 0.5, 1 + 0.01 * rnd() + b * 0.4,
+      const g = [move + 0.01 * rnd() + b * 0.7, Math.sin(roll) + 0.01 * rnd() + b * 0.5, Math.cos(roll) + 0.01 * rnd() + b * 0.4,
                  30 * Math.cos(2 * Math.PI * 0.25 * s) + rnd() + b * 40, rnd() + b * 25, rnd()];
       for (let k = 0; k < 6; k++) out[i * 6 + k] = Math.max(-32768, Math.min(32767, Math.round(g[k] * (k < 3 ? ACC_LSB : GYR_LSB))));
     }
@@ -615,6 +796,7 @@ addEventListener('keydown', e => {
   if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || !$('wifi').hidden) return;
   if (e.key === ' ') { e.preventDefault(); setFollow(!follow); }
   else if (e.key === 'm') addMark();
+  else if (e.key === 'v') setViz(!vizOn);
   else if (e.key === 'ArrowLeft') pan(-0.25);
   else if (e.key === 'ArrowRight') pan(0.25);
   else if (e.key === '+' || e.key === '=') zoomAt(0.5, 0.5);
@@ -735,6 +917,10 @@ function drawOverlays(o) {
   if (selEv && selEv.end >= o.start && selEv.start <= end) { o.g.strokeStyle = '#ff4d4d'; o.g.strokeRect(x(selEv.start), 0.5, Math.max(2, x(selEv.end) - x(selEv.start)), o.H - 1); }
   o.g.strokeStyle = '#4da3ff';
   for (const m of P.marks) if (m >= o.start && m <= end) { o.g.beginPath(); o.g.moveTo(x(m), 0); o.g.lineTo(x(m), o.H); o.g.stroke(); }
+  if (vizOn && !vizLive()) {                 // the moment the orientation view shows
+    const s = vizSeq(); o.g.strokeStyle = '#e8e8e8'; o.g.setLineDash([3, 3]);
+    o.g.beginPath(); o.g.moveTo(x(s), 0); o.g.lineTo(x(s), o.H); o.g.stroke(); o.g.setLineDash([]);
+  }
 }
 
 function drawSpec(c, start, n, ticks) {
@@ -799,10 +985,71 @@ function draw() {
   $('spanTxt').textContent = fmtDur(n / P.fs);
 }
 
+// ---------- orientation view ----------
+const store = { get: k => { try { return localStorage.getItem('imubump.' + k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem('imubump.' + k, v); } catch (e) { /* storage off: settings last for this visit */ } } };
+const vizSaved = parseMount(store.get('vizRef'));
+let vizOn = false, vizRef = null, vizMesh = null, vizTxt = '', vizKey = '';
+let vizUp = vizSaved ? vizSaved.up : [0, 0, 1], vizTurnN = vizSaved ? vizSaved.turn : 0;   // mounting, kept across visits
+$('vizModel').value = store.get('vizModel') === 'plane' ? 'plane' : 'buggy';
+const vizLive = () => P === liveP && follow;
+function vizSeq() { return vizLive() ? P.latest : Math.max(P.oldest(), Math.min(P.latest, Math.round(viewEnd - viewN / 2))); }   // view centre, inside the data held
+function vizQ() { return vizLive() ? (P.att.ready ? P.att.q : null) : P.attAt(vizSeq()); }
+function setViz(on) { vizOn = on; $('viz').hidden = !on; $('vizBtn').classList.toggle('on', on); store.set('viz', on ? '1' : '0'); dirty = true; }
+function saveRef() { store.set('vizRef', JSON.stringify({ up: vizUp, turn: vizTurnN })); }
+$('vizBtn').onclick = () => setViz(!vizOn);
+// In playback the reference applies to that recording only; the saved (live) mounting is left alone.
+function setRef(r) { vizRef = r; if (P === liveP) { vizUp = r.up; vizTurnN = r.turn; saveRef(); } }
+$('vizLevel').onclick = () => {
+  const q = vizQ(); if (!q) { msg('no orientation for this moment yet'); return; }
+  setRef(makeRef(q, vizRef ? vizRef.turn : vizTurnN)); msg('this pose is now level, facing forward');
+};
+$('vizTurn').onclick = () => {
+  const q = vizQ(); if (!q) { msg('no orientation for this moment yet'); return; }
+  setRef(makeRef(q, ((vizRef ? vizRef.turn : vizTurnN) + 1) % 4, vizRef ? vizRef.up : vizUp));
+};
+$('vizModel').onchange = () => { vizMesh = null; store.set('vizModel', $('vizModel').value); };
+const VIZ_CAM = [-3, -2.2, 1.7], VIZ_TGT = [0, 0, -0.1];
+const vizSide = (v, pos, neg) => Math.abs(v) < 0.5 ? '0°' : Math.abs(v).toFixed(0) + '° ' + (v > 0 ? pos : neg);
+function drawViz() {
+  const c = $('cViz'), g = setup(c), W = c.width, H = c.height, q = vizQ();
+  const at = vizLive() ? 'live' : P.latest < 0 ? '' : 'at ' + fmtT(P.timeOf(vizSeq()));
+  const key = [q, W, H, $('vizModel').value, vizRef && [vizRef.yaw, vizRef.turn, vizRef.up], at].join('|');
+  if (key === vizKey) return;                 // nothing changed (paused, playback): keep the last picture
+  vizKey = key;
+  g.clearRect(0, 0, W, H);
+  let txt = 'no orientation for this moment';
+  if (q) {
+    if (!vizRef) vizRef = makeRef(q, vizTurnN, vizUp);   // heading zero at the first orientation shown
+    const kind = $('vizModel').value;
+    if (!vizMesh || vizMesh.kind !== kind) { vizMesh = buildMesh(kind); vizMesh.kind = kind; }
+    const qv = attitudeView(q, vizRef), cam = makeCamera(W, H, VIZ_CAM, VIZ_TGT), z = vizMesh.ground;
+    g.lineWidth = DPR(); g.strokeStyle = '#2a313a'; g.beginPath();
+    for (let i = -5; i <= 5; i++) {
+      for (const [a, b] of [[[i * 0.5, -2.5, z], [i * 0.5, 2.5, z]], [[-2.5, i * 0.5, z], [2.5, i * 0.5, z]]]) {
+        const pa = cam.project(a), pb = cam.project(b); g.moveTo(pa[0], pa[1]); g.lineTo(pb[0], pb[1]);
+      }
+    }
+    g.stroke();
+    const sh = meshShadow(vizMesh, qv).map(cam.project);
+    g.fillStyle = 'rgba(0,0,0,0.35)'; g.beginPath(); sh.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.fill();
+    g.strokeStyle = 'rgba(0,0,0,0.3)'; g.lineJoin = 'round';
+    for (const f of projectMesh(vizMesh, qv, cam)) {
+      g.fillStyle = 'rgb(' + f.rgb.join(',') + ')'; g.beginPath();
+      f.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.fill(); g.stroke();
+    }
+    const e = eulerDeg(qv);
+    txt = 'roll ' + vizSide(e.roll, 'right', 'left') + '   pitch ' + vizSide(e.pitch, 'nose up', 'nose down') + '\nheading ' + vizSide(e.yaw, 'left', 'right');
+  }
+  if (txt + at !== vizTxt) { vizTxt = txt + at; $('vizTxt').textContent = txt; $('vizAt').textContent = at; }
+}
+setViz(store.get('viz') === '1');
+
 let lastDraw = 0;
 function frame() {
   const t0 = performance.now();
   if (P.latest >= 0 && (dirty || t0 - lastDraw > 500)) { draw(); lastDraw = t0; dirty = false; }
+  if (vizOn) drawViz();
   const held = (liveP.latest + 1 - liveP.oldest()) / liveP.fs;
   $('status').textContent = (P === liveP ? conn : 'playback') + (P === liveP && !st.imu && !demo ? '  IMU NOT FOUND' : '') +
     '  rate ' + st.rate + ' Hz  fifo-ovf ' + st.ovf + '  i2c-err ' + st.i2c + (st.rssi ? '  rssi ' + st.rssi + ' dBm' : '') +
@@ -856,11 +1103,11 @@ async function reloadPlayback(first) {
   P = pb; selEv = null;
   $('pbbar').hidden = false; $('pbName').textContent = pbName;
   setFollow(false);
-  if (!keepView) { viewN = pb.latest + 1 - pb.oldest(); viewEnd = pb.latest + 1; }
+  if (!keepView) { viewN = pb.latest + 1 - pb.oldest(); viewEnd = pb.latest + 1; vizRef = null; }   // new file: new heading zero
   rebuildEvents(); msg(pbName + ': ' + fmtT(sessionSpan(pbDec) / pb.fs) + ', ' + pb.events.length + ' bumps');
 }
 $('pbClose').onclick = () => {
-  replayGen++; P = liveP; pbDec = null; selEv = null;
+  replayGen++; P = liveP; pbDec = null; selEv = null; vizRef = null;
   $('pbbar').hidden = true; $('thr').value = liveP.thr; $('fc').value = liveP.fc;
   viewN = 10 * P.fs; setFollow(true); rebuildEvents();
 };

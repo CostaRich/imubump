@@ -173,6 +173,14 @@ so you can check the page without the board.
 - **save** downloads everything in memory as a `.imub` session (raw samples, about 50 MB per
   hour). **open** plays one back; in playback, changing threshold or high-pass re-runs
   detection on the whole file. Live collection continues meanwhile.
+- **visualize** (v) shows which way the board is pointing as a small 3D buggy or plane. The gyro
+  carries the motion and gravity corrects the tilt, so roll and pitch hold steady; heading has no
+  compass and drifts slowly. Hold the board in its normal pose and press **level here**: that pose
+  becomes level and facing forward. If tipping the board's front down rolls the model instead of
+  dipping its nose, press **turn 90°** until it dips. Both are remembered by the browser. Gyro bias
+  is learned whenever the board sits still for a second or two. Sustained acceleration (braking,
+  cornering) leans the model, as it does any tilt estimate referenced to gravity. When the view is
+  not following live (and in playback), the model shows the moment under the white line on the charts.
 - **csv view** exports the samples in view (up to 15 min), **csv bumps** the bump list.
   The board's own `/csv?s=N` gives the last N s of its 120 s buffer.
 - **mark** (or `m`) drops a blue line and a blue entry in the side list, e.g. when a test starts. Click the entry to jump back to it.

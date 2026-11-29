@@ -2,7 +2,7 @@
 const fs = require('fs'), assert = require('assert');
 const html = fs.readFileSync(__dirname + '/../web/index.html', 'utf8');
 const pure = html.split('// ==PURE-BEGIN==')[1].split('// ==PURE-END==')[0];
-const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, missingSamples, bandEdges, windowFeatures, BLK, HOP, NBIN};')();
+const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, missingSamples, bandEdges, windowFeatures, BLK, HOP, NBIN, makeAttitude, parseMount, qmul, qconj, qrot, qaxis, qFromTo, eulerDeg, makeRef, attitudeView, buildMesh, makeCamera, projectMesh, hull2d, meshShadow};')();
 
 // 1. Parser: build a frame exactly as the firmware does (LE header, BE samples), split it across chunks.
 function frame(seq, samples) {
@@ -193,3 +193,100 @@ const FFW = M.windowFeatures(PFW, 9000, 12000), FFB = M.windowFeatures(PFB, 9000
 assert.strictEqual(FFW.rows.length, FFB.rows.length);
 assert.deepStrictEqual(FFW.rows, FFB.rows, 'wrapped and unwrapped features match');
 console.log('window features across ring wrap ok:', FFW.rows.length, 'windows');
+
+// 16. Attitude (orientation from accel + gyro).
+const D2R = Math.PI / 180, near = (a, b, tol, what) => assert.ok(Math.abs(a - b) <= tol, what + ': ' + a.toFixed(2) + ' want ' + b);
+const rollG = r => [0, Math.sin(r * D2R), Math.cos(r * D2R)];          // gravity in the body after rolling r degrees
+const pitchG = p => [Math.sin(p * D2R), 0, Math.cos(p * D2R)];        // after pitching nose up p degrees
+function runAtt(A, n, acc, gyr) { for (let i = 0; i < n; i++) { const a = acc(i), g = gyr(i); A.update(a[0], a[1], a[2], g[0], g[1], g[2], 1 / 1125); } }
+// conventions: euler of plain rotations
+near(M.eulerDeg(M.qaxis([1, 0, 0], 20 * D2R)).roll, 20, 1e-9, 'roll about +x');
+near(M.eulerDeg(M.qaxis([0, 1, 0], -20 * D2R)).pitch, 20, 1e-9, 'nose up is about -y');
+near(M.eulerDeg(M.qaxis([0, 0, 1], 20 * D2R)).yaw, 20, 1e-9, 'yaw left about +z');
+const qf = M.qFromTo([0, 0, 1], [0, 0, -1]), fl = M.qrot(qf, [0, 0, 1]);
+assert.ok(Math.abs(fl[2] + 1) < 1e-9, 'qFromTo handles opposite vectors');
+// starts from gravity: a board resting rolled 30 degrees reads as rolled 30 degrees at once
+let A = M.makeAttitude(); runAtt(A, 1, () => rollG(30), () => [0, 0, 0]);
+near(M.eulerDeg(A.q).roll, 30, 0.01, 'initial roll from gravity');
+A = M.makeAttitude(); runAtt(A, 1, () => pitchG(25), () => [0, 0, 0]);
+near(M.eulerDeg(A.q).pitch, 25, 0.01, 'initial pitch from gravity');
+// accel correction pulls tilt the right way: start level, then gravity says rolled 30 with no gyro
+A = M.makeAttitude(); runAtt(A, 10, () => rollG(0), () => [0, 0, 0]); runAtt(A, 6 * 1125, () => rollG(30), () => [0, 0, 0]);
+near(M.eulerDeg(A.q).roll, 30, 0.5, 'tilt converges to gravity');
+// gyro and accel agree: roll at 45 deg/s for 1 s with matching gravity ends at 45, heading unchanged
+A = M.makeAttitude(); runAtt(A, 1125, i => rollG(45 * i / 1125), () => [45, 0, 0]);
+let eu = M.eulerDeg(A.q); near(eu.roll, 45, 1.5, 'roll by gyro'); near(eu.yaw, 0, 0.5, 'no heading change');   // roll: the accel low-pass lags ~30 ms, ~1 deg at 45 deg/s
+// a turn about the vertical: 90 deg/s for 1 s
+A = M.makeAttitude(); runAtt(A, 1125, () => rollG(0), () => [0, 0, 90]);
+near(M.eulerDeg(A.q).yaw, 90, 0.3, 'yaw by gyro');
+// gyro bias is learned while still, then heading stops drifting
+A = M.makeAttitude(); runAtt(A, 8 * 1125, () => rollG(0), () => [0.5, -0.4, 3]);
+near(A.bias[2], 3, 0.1, 'bias z learned'); near(A.bias[0], 0.5, 0.05, 'bias x learned');
+const y0 = M.eulerDeg(A.q).yaw; runAtt(A, 10 * 1125, () => rollG(0), () => [0.5, -0.4, 3]);
+near(M.eulerDeg(A.q).yaw - y0, 0, 1, 'heading steady after bias learned');
+// a steady 20 deg/s turn is not mistaken for bias
+A = M.makeAttitude(); runAtt(A, 5 * 1125, () => rollG(0), () => [0, 0, 20]); near(A.bias[2], 0, 1e-9, 'fast turn not learned as bias');
+// sustained |a| far from 1 g (here 1.58 g, pointing 35 deg off) is not trusted: the level estimate holds
+A = M.makeAttitude(); runAtt(A, 10, () => rollG(0), () => [0, 0, 0]); runAtt(A, 5 * 1125, () => [0, 0.9, 1.3], () => [0, 0, 0]);
+near(M.eulerDeg(A.q).roll, 0, 1, 'untrusted accel ignored');   // the low-pass crosses the trusted band for ~0.1 s on the way up
+// a bad first sample (free fall, or a zero read) does not set the starting orientation
+A = M.makeAttitude(); runAtt(A, 1, () => [0, 0, 0], () => [0, 0, 0]); assert.strictEqual(A.ready, false, 'not ready on |a| = 0');
+runAtt(A, 1, () => rollG(10), () => [0, 0, 0]); assert.strictEqual(A.ready, true); near(M.eulerDeg(A.q).roll, 10, 0.01, 'starts from the first good sample');
+// hard vibration (1.5 g at 140 Hz) on a level board does not tip the estimate
+A = M.makeAttitude(); runAtt(A, 5 * 1125, i => { const b = 1.5 * Math.sin(2 * Math.PI * 140 * i / 1125); return [b, 0.6 * b, 1 + 0.4 * b]; }, () => [0, 0, 0]);
+eu = M.eulerDeg(A.q); near(eu.roll, 0, 3, 'roll under vibration'); near(eu.pitch, 0, 3, 'pitch under vibration');
+console.log('attitude filter ok');
+
+// 17. Reference ("level here") and forward choice.
+const qTilted = M.qmul(M.qaxis([0, 0, 1], 0.7), M.qmul(M.qaxis([1, 0, 0], 0.3), M.qaxis([0, 1, 0], -0.2)));   // board mounted crooked
+let rf = M.makeRef(qTilted, 0), v0 = M.eulerDeg(M.attitudeView(qTilted, rf));
+for (const k of ['roll', 'pitch', 'yaw']) near(v0[k], 0, 1e-6, 'level at the reference: ' + k);
+// tipping the board's front down from there shows as nose down
+let qn = M.qmul(M.qmul(qTilted, M.qconj(rf.tilt)), M.qmul(M.qaxis([0, 1, 0], 15 * D2R), rf.tilt));
+near(M.eulerDeg(M.attitudeView(qn, rf)).pitch, -15, 1e-6, 'front down reads nose down');
+// flat board whose front is its +y side: with one quarter turn, rolling about body x reads as pitch, not roll
+const q0 = M.qaxis([0, 0, 1], 0.4); rf = M.makeRef(q0, 1);
+const vq = M.eulerDeg(M.attitudeView(M.qmul(q0, M.qaxis([1, 0, 0], 20 * D2R)), rf));
+near(Math.abs(vq.pitch), 20, 1e-6, 'turned: body x roll is model pitch'); near(vq.roll, 0, 1e-6, 'turned: no model roll');
+// a saved up vector gives the same reference as one made in place
+const refS = M.makeRef(qTilted, 0, M.makeRef(qTilted, 0).up.slice());
+near(M.eulerDeg(M.attitudeView(qTilted, refS)).roll, 0, 1e-6, 'saved reference');
+assert.deepStrictEqual(M.parseMount('{"up":[0,0.2,0.98],"turn":5}'), { up: [0, 0.2, 0.98], turn: 1 });
+assert.deepStrictEqual(M.parseMount('{"up":[0,0,1],"turn":-1}'), { up: [0, 0, 1], turn: 3 });
+for (const bad of [null, '', 'not json', 'null', '{}', '{"up":[0,0]}', '{"up":[0,0,"1"]}', '{"up":[0,0,0.05]}', '{"up":[0,0,1e999]}'])
+  assert.strictEqual(M.parseMount(bad), null, 'rejects ' + bad);
+console.log('attitude reference ok');
+
+// 18. Processor keeps orientation per HOP; after a gap, tilt re-settles and heading is kept.
+const PA = M.makeProcessor(20000); PA.thr = 99;
+for (let s = 0; s < 3000; s++) { const g = rollG(0); PA.add(s, g[0], g[1], g[2], 0, 0, 90 * (s < 1125 ? 1 : 0)); }
+near(M.eulerDeg(PA.attAt(2999)).yaw, 90, 0.5, 'stored orientation');
+near(M.eulerDeg(PA.attAt(500)).yaw, 90 * 480 / 1125, 0.5, 'orientation looked up mid-turn');
+assert.strictEqual(PA.attAt(5000), null);
+assert.strictEqual(PA.attAt(3400), null, 'no orientation inside a gap more than 8 columns from the last stored one');
+for (let s = 3500; s < 4700; s++) { const g = rollG(20); PA.add(s, g[0], g[1], g[2], 0, 0, 0); }   // gap, then the board is rolled
+eu = M.eulerDeg(PA.attAt(4699)); near(eu.roll, 20, 0.5, 'tilt after gap'); near(eu.yaw, 90, 2, 'heading kept over gap');
+console.log('processor attitude ok');
+
+// 19. Mesh and projection.
+for (const kind of ['buggy', 'plane']) {
+  const mesh = M.buildMesh(kind), cam = M.makeCamera(300, 220, [-3, -2.2, 1.7], [0, 0, -0.1]);
+  for (const pt of mesh.parts) for (const f of pt.faces) {
+    assert.ok(Math.abs(Math.hypot(...f.n) - 1) < 1e-9, kind + ' unit normal');
+    assert.ok((f.c[0] - pt.c[0]) * f.n[0] + (f.c[1] - pt.c[1]) * f.n[1] + (f.c[2] - pt.c[2]) * f.n[2] > 0, kind + ' normal points outward');
+    for (const p of f.p) assert.ok(Math.abs((p[0] - f.p[0][0]) * f.n[0] + (p[1] - f.p[0][1]) * f.n[1] + (p[2] - f.p[0][2]) * f.n[2]) < 1e-9, kind + ' planar face');
+  }
+  const total = mesh.parts.reduce((n, pt) => n + pt.faces.length, 0), vis = M.projectMesh(mesh, [1, 0, 0, 0], cam);
+  assert.ok(vis.length > 0.25 * total && vis.length < 0.75 * total, kind + ' back faces culled: ' + vis.length + ' of ' + total);
+  for (const v of vis) for (const [x, y] of v.pts) assert.ok(x > 0 && x < 300 && y > 0 && y < 220, kind + ' on screen: ' + x + ',' + y);
+  // upside down, the camera sees the underside (the visible set changes)
+  const flip = M.projectMesh(mesh, M.qaxis([1, 0, 0], Math.PI), cam), sig = fs => fs.map(f => f.rgb.join() + '@' + f.pts.map(p => p.map(Math.round).join()).join()).sort().join(';');
+  assert.ok(flip.length > 0.25 * total, kind + ' flipped still drawn');
+  assert.notStrictEqual(sig(flip), sig(vis), kind + ' flipped shows different faces');
+  const PE = M.makeProcessor(M.BLK); PE.thr = 99; for (let s = 0; s < 3 * M.BLK; s++) PE.add(s, 0, 0, 1, 0, 0, 0);
+  assert.strictEqual(PE.attAt(PE.oldest() - 1), null, 'no orientation for evicted samples');
+  const sh = M.meshShadow(mesh, [1, 0, 0, 0]);
+  assert.ok(sh.length >= 4 && sh.every(p => p[2] === mesh.ground), kind + ' shadow on the ground');
+}
+assert.deepStrictEqual(M.hull2d([[0, 0], [2, 0], [1, 1], [2, 2], [0, 2], [1, 0.5]]), [[0, 0], [2, 0], [2, 2], [0, 2]]);
+console.log('mesh + projection ok');

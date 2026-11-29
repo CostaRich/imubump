@@ -21,3 +21,15 @@ Notes:
 - TD-12: an unpinned `espressif32` resolves to the official Arduino 2.x platform, which can't build this code.
   Pinned to pioarduino 55.03.37.
 - TD-11/TD-19: `tools/test.sh [--build]` runs everything; `.github/workflows/ci.yml` runs it with the firmware build on push and PR.
+
+## 2026-11-28
+
+- [x] TD-35 Orientation view: a 3D buggy or plane on the page that turns as the board does, so anyone can see what the sensor is reporting.
+  - [x] TD-35.1 Complementary (Mahony-style) attitude filter in the PURE block: gyro integration, accel correction low-passed at 5 Hz and trusted less as |a| leaves 1 g, gyro bias learned while still. Runs on every sample in the processor, with a quaternion kept every HOP so playback can be scrubbed. Tests: conventions, tilt convergence, gyro/accel agreement, bias learning, no false bias from a steady turn, 1.5 g vibration, heading kept over a gap.
+  - [x] TD-35.2 "level here" and "turn 90°" reference (mounting saved in localStorage), with tests for a crooked mount and a turned front.
+  - [x] TD-35.3 Hand-written flat-shaded renderer (convex parts, back-face culling, far-to-near parts, ground grid, shadow), no libraries since the access point has no internet. Tests: planar outward faces, culling, on screen.
+  - [x] TD-35.4 "visualize" toggle (key v) with the panel at the top of the side column; live it shows the latest sample, otherwise the view centre, marked by a white line on the charts. The demo's roll now matches its gyro x.
+  - [ ] TD-35.5 Hardware check: moved to `TODO_SCRAPS.md`.
+
+Notes:
+- TD-35: replay costs about 0.7 s more per hour of data (0.9 s to 1.6 s per hour in node).

@@ -33,3 +33,23 @@ Notes:
 
 Notes:
 - TD-35: replay costs about 0.7 s more per hour of data (0.9 s to 1.6 s per hour in node).
+
+## 2026-11-29
+
+- [x] TD-9 Version the stream frame: bits 4-7 of the header flags carry the frame version (1 since TD-36, 0 before). The page refuses a version it does not know, stops reconnecting and says to reload.
+- [x] TD-36 Compass heading from the ICM-20948's AK09916 magnetometer.
+  - [x] TD-36.1 Firmware: bypass mode, AK09916 at 100 Hz (continuous mode 4), read ST1..ST2 in one go, overflow (HOFL) gives no reading; retries every 5 s if missing. Ring and stream records are 18 bytes (the latest reading held between updates); `/csv` gains mx/my/mz in µT; `/status` gains `mag_ok` and `mag_errors`. `magDecode` in `web_util.h` with a host test. Register facts checked against the AK09916C datasheet.
+  - [x] TD-36.2 Page: frame versions 0 and 1; the magnetometer kept every HOP; heading pulled to magnetic north (about the vertical only) while the field strength is within 25% of the calibrated one and tilt is trusted; the first good reading sets it outright.
+  - [x] TD-36.3 Calibration: axis-aligned ellipsoid fit (hard-iron offset, per-axis scale) with coverage, field-strength and scatter checks, then the one of 24 axis rotations under which the field turns as the gyro says (dm/dt = m x w), so the magnetometer's mounting inside the package is measured, not assumed. Saved in the browser.
+  - [x] TD-36.4 View: with the compass, heading is a bearing (N into the screen); without, relative to level here as before.
+  - [x] TD-36.5 Session files carry the magnetometer per HOP and the calibration in a trailing block (older pages ignore it); replay reproduces the live orientation exactly. The demo has a matching synthetic magnetometer.
+  - [ ] TD-36.6 Hardware check: moved to `TODO_SCRAPS.md`.
+
+Notes:
+- TD-36: the ring grows from 12 to 18 bytes a sample (2.4 MB of PSRAM for 120 s); the internal-RAM fallback drops from 10 s to 6 s.
+- [x] Page fix (no TD): a canvas grew by the screen's pixel ratio each time its width changed (`setup()` re-read the height attribute it had just overwritten). On a phone at 2.8x the orientation canvas reached 38 737 px and hid the panel. Design height is now read once; the orientation text wraps. Found by reading the live page on the phone over adb.
+- [x] Page fix (no TD): an exception in any part of the draw loop no longer stops it (it used to freeze the page until reload); the error is shown in the header. The attitude filter resets itself if its state ever turns non-finite.
+- [x] Flashing (no TD): uploads need no BOOT/RESET presses. `ARDUINO_USB_MODE=1` (hardware USB-Serial/JTAG instead of TinyUSB, which re-enumerated on reset) and a watchdog reset after upload; the monitor leaves RTS/DTR low. Checked with repeated uploads from running firmware.
+
+Notes:
+- TD-36 calibration: the first version took the field's rate of change over one HOP (28 ms); on a real hand tumble the noise hid the axis rotation. Over 0.15 s it is clear. The real tumble is now a test fixture (`test/fixtures/tumble-cal.json`); the board's magnetometer reads the board's (x, -y, -z), inclination +32 deg, 29.5 uT (Costa Rica, about +30 to +35 deg expected).

@@ -23,7 +23,7 @@ canvas{width:100%;display:block;background:#0c0f12;border:1px solid var(--grid);
 #wifi[hidden]{display:none}#wifi .box{background:var(--bg);border:1px solid #333b45;border-radius:6px;padding:12px 16px;max-width:460px;width:100%}
 #wifi h3{margin:0 0 8px}#wNets div{padding:3px 4px;cursor:pointer;font-family:ui-monospace,monospace;font-size:12px}#wNets div:hover{background:#1c2128}
 #wNets div.no{color:var(--mut);cursor:default}#viz{margin-bottom:10px}#viz[hidden]{display:none}#cViz{cursor:default}
-#vizTxt{font-family:ui-monospace,monospace;font-size:12px;margin:4px 0;white-space:pre}.mut{color:var(--mut);font-size:12px}#wState{font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap}
+#vizTxt{font-family:ui-monospace,monospace;font-size:12px;margin:4px 0;white-space:pre-wrap}.mut{color:var(--mut);font-size:12px}#wState{font-family:ui-monospace,monospace;font-size:12px;white-space:pre-wrap}
 </style></head><body>
 <header><b>imubump</b>
 <span class="grp"><button id="live" class="on" title="follow live data (space)">live</button>
@@ -54,10 +54,14 @@ canvas{width:100%;display:block;background:#0c0f12;border:1px solid var(--grid);
 </div><div id="side"><div id="viz" hidden><h3>Orientation <span id="vizAt" class="mut"></span></h3>
 <canvas id="cViz" height="220"></canvas>
 <div id="vizTxt"></div>
-<div class="grp"><button id="vizLevel" title="hold the board in its normal pose, then press: that pose becomes level and facing forward">level here</button>
+<div class="grp"><button id="vizLevel" title="hold the board in its normal pose, then press: that pose becomes level (and, without the compass, facing forward)">level here</button>
 <button id="vizTurn" title="which side of the board is the front: tip the board's front down; if the model rolls instead of dipping its nose, press this">turn 90&deg;</button>
 <select id="vizModel"><option value="buggy">buggy</option><option value="plane">plane</option></select></div>
-<p class="mut">From the gyro, with gravity correcting the tilt. Heading has no compass, so it drifts slowly: press level here to reset it.
+<div class="grp" style="margin-top:4px"><button id="magCal" title="turn the board through every direction for 30 s so the compass can learn its offsets">calibrate compass</button>
+<button id="magOff" title="stop using the compass: heading is then relative to level here, and drifts" hidden>compass off</button></div>
+<div id="magTxt" class="mut"></div>
+<p class="mut">From the gyro, with gravity correcting the tilt and, once calibrated, the compass correcting the heading (magnetic north is
+straight into the screen, marked N). Without the compass, heading drifts slowly: press level here to reset it.
 When the view is not following live, this shows the moment at the white line on the charts.</p></div>
 <h3>Bumps and marks <span id="evn" class="mut"></span></h3>
 <p class="mut">E = energy of the high-passed accel over the bump (g&sup2;&middot;ms), &Delta;v = velocity change, Hz = dominant frequency. Click a bump to zoom to it, or a mark (blue) to jump there.</p>
@@ -74,26 +78,36 @@ sign-in web page (guest/captive portal) will not work, and some guest networks b
 </div></div>
 <script>
 // ==PURE-BEGIN==
-const MAGIC = 0x4249, HDR = 16, REC = 12, FS = 1125, ACC_LSB = 2048, GYR_LSB = 32.8, G0 = 9.80665;
+const MAGIC = 0x4249, HDR = 16, REC = 12, FS = 1125, ACC_LSB = 2048, GYR_LSB = 32.8, G0 = 9.80665, MAG_UT = 0.15;
+const FRAME_REC = { 0: 12, 1: 18 };          // record bytes per stream frame version (firmware FRAME FORMAT)
 const NFFT = 128, HOP = 32, NBIN = NFFT / 2, BLK = 256, CPB = BLK / HOP, DB0 = 120, RMSN = 25, TAIL = 50, MAX_EVENTS = 20000;
 const LSB = [ACC_LSB, ACC_LSB, ACC_LSB, GYR_LSB, GYR_LSB, GYR_LSB];
 
-// Reassembles frames from arbitrary stream chunks. onFrame(status, Int16Array samples, count)
-function makeParser(onFrame) {
+// Reassembles frames from arbitrary stream chunks. onFrame(status, Int16Array samples (6 per record), count,
+// Int16Array mag (3 per record, raw) or null). A frame version this page does not know calls onBad(version)
+// and stops parsing: its record size is unknown, so nothing after it can be trusted.
+function makeParser(onFrame, onBad) {
+  let dead = false;
   let buf = new Uint8Array(0);
   return function push(chunk) {
     const nb = new Uint8Array(buf.length + chunk.length); nb.set(buf); nb.set(chunk, buf.length); buf = nb;
     let off = 0;
-    while (buf.length - off >= HDR) {
+    while (!dead && buf.length - off >= HDR) {
       const dv = new DataView(buf.buffer, buf.byteOffset + off);
       if (dv.getUint16(0, true) !== MAGIC) { off++; continue; }   // resync
-      const count = dv.getUint16(2, true), need = HDR + count * REC;
+      const flags = dv.getUint8(13), ver = flags >> 4, rec = FRAME_REC[ver];
+      if (!rec) { dead = true; if (onBad) onBad(ver); break; }
+      const count = dv.getUint16(2, true), need = HDR + count * rec, nv = rec / 2;
       if (buf.length - off < need) break;
       const st = { seq: dv.getUint32(4, true), ovf: dv.getUint16(8, true), i2c: dv.getUint16(10, true),
-                   rssi: dv.getInt8(12), imu: (dv.getUint8(13) & 1) === 1, rate: dv.getUint16(14, true) };
-      const s = new Int16Array(count * 6);
-      for (let i = 0; i < count * 6; i++) s[i] = dv.getInt16(HDR + i * 2, false);   // samples are big-endian
-      onFrame(st, s, count);
+                   rssi: dv.getInt8(12), imu: (flags & 1) === 1, mag: (flags & 2) === 2, ver, rate: dv.getUint16(14, true) };
+      const s = new Int16Array(count * 6), m = nv > 6 ? new Int16Array(count * 3) : null;
+      for (let r = 0; r < count; r++) {                            // samples are big-endian
+        const o = HDR + r * rec;
+        for (let k = 0; k < 6; k++) s[r * 6 + k] = dv.getInt16(o + k * 2, false);
+        if (m) for (let k = 0; k < 3; k++) m[r * 3 + k] = dv.getInt16(o + 12 + k * 2, false);
+      }
+      onFrame(st, s, count, m);
       off += need;
     }
     buf = buf.slice(off);
@@ -138,7 +152,8 @@ function makeProcessor(capIn, onEvent) {
     spec: new Uint8Array(ncol * NBIN), colTag: new Int32Array(ncol).fill(-1),
     bMin: [0, 1, 2, 3, 4, 5, 6].map(() => new Float32Array(nblk)), bMax: [0, 1, 2, 3, 4, 5, 6].map(() => new Float32Array(nblk)),
     bTag: new Int32Array(nblk).fill(-1), sMax: new Uint8Array(nblk * NBIN), sTag: new Int32Array(nblk).fill(-1),
-    wallSeq: -1, wallMs: 0, att: makeAttitude(), qs: new Float32Array(ncol * 4), qTag: new Int32Array(ncol).fill(-1) };
+    wallSeq: -1, wallMs: 0, att: makeAttitude(), qs: new Float32Array(ncol * 4), qTag: new Int32Array(ncol).fill(-1),
+    mag: new Int16Array(ncol * 3), magTag: new Int32Array(ncol).fill(-1), magNow: null, magCal: null, calLog: null };
   const fft = makeFFT(NFFT), hann = new Float32Array(NFFT), re = new Float32Array(NFFT), im = new Float32Array(NFFT);
   for (let i = 0; i < NFFT; i++) hann[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (NFFT - 1));
   const sq = new Float32Array(RMSN), lpH = [0, 1, 2].map(() => new Float32Array(RMSN));
@@ -172,7 +187,7 @@ function makeProcessor(capIn, onEvent) {
     P.events.push(e); if (P.events.length > MAX_EVENTS) P.events.shift();
     if (onEvent) onEvent(e);
   }
-  function restart() { prev = null; hcount = 0; sq.fill(0); sqsum = 0; sqi = 0; P.att.reset(); }
+  function restart() { prev = null; hcount = 0; sq.fill(0); sqsum = 0; sqi = 0; P.att.reset(); P.magNow = null; }
   // Orientation at seq, from the quaternion stored every HOP samples (the last one at or before seq).
   P.attAt = function (s) {
     if (s > P.latest || s < P.oldest()) return null;
@@ -183,7 +198,10 @@ function makeProcessor(capIn, onEvent) {
   };
 
   // seq must increase; a jump is recorded as a gap and restarts the filters. Returns false if seq went backwards.
-  P.add = function (seq, ax, ay, az, gx, gy, gz) {
+  // Raw magnetometer reading (sensor axes, LSB) stored every HOP samples, or null.
+  P.magAt = function (col) { const k = col % ncol; return P.magTag[k] === col ? [P.mag[k * 3], P.mag[k * 3 + 1], P.mag[k * 3 + 2]] : null; };
+  // mx my mz: raw magnetometer (LSB), the latest reading held between updates; 0 0 0 = none. Omitted = unchanged.
+  P.add = function (seq, ax, ay, az, gx, gy, gz, mx, my, mz) {
     if (P.latest >= 0 && seq !== P.latest + 1) {
       if (seq <= P.latest) return false;
       P.gaps++; P.missing.push([P.latest + 1, seq - P.latest - 1]); P.missingTotal += seq - P.latest - 1;
@@ -209,8 +227,17 @@ function makeProcessor(capIn, onEvent) {
     sqi = (sqi + 1) % RMSN;
     const v = Math.sqrt(Math.max(sqsum, 0) / RMSN);
     P.vib[i] = v;
+    if (mx !== undefined) P.magNow = mx || my || mz ? [mx, my, mz] : null;
     P.att.update(ax, ay, az, gx, gy, gz, 1 / P.fs);
-    if (seq % HOP === 0 && P.att.ready) { const c = seq / HOP, k = c % ncol; P.qs.set(P.att.q, k * 4); P.qTag[k] = c; }
+    if (seq % HOP === 0) {                    // magnetometer and orientation are kept per HOP
+      const c = seq / HOP, k = c % ncol;
+      if (P.magNow) {
+        P.mag.set(P.magNow, k * 3); P.magTag[k] = c;
+        if (P.magCal && P.att.ready) P.att.magUpdate(magBody(P.magCal, P.magNow), HOP / P.fs, P.magCal.field);
+        if (P.calLog && P.calLog.length < 20000) P.calLog.push({ seq, m: P.magNow.map(v => v * MAG_UT), w: [gx, gy, gz] });
+      }
+      if (P.att.ready) { P.qs.set(P.att.q, k * 4); P.qTag[k] = c; }
+    }
 
     const b = Math.floor(seq / BLK), bi = b % nblk;
     if (P.bTag[bi] !== b) { P.bTag[bi] = b; for (let k = 0; k < 7; k++) { P.bMin[k][bi] = Infinity; P.bMax[k][bi] = -Infinity; } }
@@ -252,10 +279,11 @@ function makeProcessor(capIn, onEvent) {
     P.latest = seq;
     return true;
   };
-  P.addFrame = function (st, s, count) {
+  P.addFrame = function (st, s, count, m) {
     for (let n = 0; n < count; n++) {
       const o = n * 6;
-      P.add(st.seq + n, s[o] / ACC_LSB, s[o + 1] / ACC_LSB, s[o + 2] / ACC_LSB, s[o + 3] / GYR_LSB, s[o + 4] / GYR_LSB, s[o + 5] / GYR_LSB);
+      P.add(st.seq + n, s[o] / ACC_LSB, s[o + 1] / ACC_LSB, s[o + 2] / ACC_LSB, s[o + 3] / GYR_LSB, s[o + 4] / GYR_LSB, s[o + 5] / GYR_LSB,
+        m ? m[n * 3] : undefined, m ? m[n * 3 + 1] : undefined, m ? m[n * 3 + 2] : undefined);
     }
   };
   return P;
@@ -321,11 +349,15 @@ function sessionSegments(P) {
   return segs;
 }
 
-// Session file: "IMUB" | u32 version | u32 json length | json | pad to 2 | int16 LE samples, 6 per record, per segment.
+// Session file: "IMUB" | u32 version | u32 json length | json | pad to 2 | int16 LE samples, 6 per record, per segment
+// | optional magnetometer block (meta.mag.n entries): int32 LE column numbers (seq / HOP), then int16 LE raw x y z
+// per column. Readers that predate the block ignore the trailing bytes, so the version stays 1.
 function encodeSession(P, extra) {
-  const segs = sessionSegments(P), oldest = P.oldest();
+  const segs = sessionSegments(P), oldest = P.oldest(), magCols = [];
+  for (let c = Math.ceil(oldest / HOP); c * HOP <= P.latest; c++) if (P.magTag[c % P.ncol] === c) magCols.push(c);
   const meta = Object.assign({ format: 'imubump session', version: 1, fs: P.fs, fc: P.fc, thr: P.thr, acc_lsb: ACC_LSB, gyr_lsb: GYR_LSB,
-    t0: P.t0, wallSeq: P.wallSeq, wallMs: P.wallMs, marks: P.marks.filter(m => m >= oldest), segments: segs }, extra || {});
+    t0: P.t0, wallSeq: P.wallSeq, wallMs: P.wallMs, marks: P.marks.filter(m => m >= oldest), segments: segs },
+    magCols.length ? { mag: { n: magCols.length, ut_per_lsb: MAG_UT, hop: HOP } } : {}, P.magCal ? { magCal: P.magCal } : {}, extra || {});
   const json = new TextEncoder().encode(JSON.stringify(meta)), head = new ArrayBuffer(12), dv = new DataView(head);
   dv.setUint8(0, 73); dv.setUint8(1, 77); dv.setUint8(2, 85); dv.setUint8(3, 66);   // "IMUB"
   dv.setUint32(4, 1, true); dv.setUint32(8, json.length, true);
@@ -335,6 +367,11 @@ function encodeSession(P, extra) {
     const m = Math.min(CH, n - j0), d = new Int16Array(m * 6);
     for (let j = 0; j < m; j++) { const i = (s0 + j0 + j) % P.cap; for (let k = 0; k < 6; k++) d[j * 6 + k] = P.ch[k][i]; }
     parts.push(d);
+  }
+  if (magCols.length) {
+    const vals = new Int16Array(magCols.length * 3);
+    magCols.forEach((c, i) => vals.set(P.mag.subarray((c % P.ncol) * 3, (c % P.ncol) * 3 + 3), i * 3));
+    parts.push(new Int32Array(magCols), vals);
   }
   return parts;
 }
@@ -354,19 +391,35 @@ function decodeSession(buf) {
     segs.push({ seq, n, data: new Int16Array(buf.slice(off, off + bytes)) });
     off += bytes;
   }
-  return { meta, segs };
+  let mag = null;
+  if (meta.mag) {
+    const n = meta.mag.n;
+    if (!Number.isInteger(n) || n < 0) throw new Error('session magnetometer block has a bad count');
+    if (meta.mag.hop !== HOP) throw new Error('session magnetometer block uses hop ' + meta.mag.hop + ', this page uses ' + HOP);
+    if (off + n * 10 > buf.byteLength) throw new Error('session file is truncated');
+    mag = { cols: new Int32Array(buf.slice(off, off + n * 4)), vals: new Int16Array(buf.slice(off + n * 4, off + n * 10)) };
+  }
+  return { meta, segs, mag };
 }
 function sessionSpan(dec) { if (!dec.segs.length) return 0; const l = dec.segs[dec.segs.length - 1]; return l.seq + l.n - dec.segs[0].seq; }
 // Feeds a decoded session into P, yielding progress (0..1) every `chunk` samples. over: {thr, fc} overrides.
 function* replaySteps(dec, P, chunk, over) {
   const m = Object.assign({}, dec.meta, over || {});
   P.setFs(m.fs); P.setFc(m.fc); P.thr = m.thr; P.anchorWall(m.wallSeq, m.wallMs); P.marks = (m.marks || []).slice();
+  P.magCal = m.magCal ? parseMagCal(JSON.stringify(m.magCal)) : null;   // a file's calibration is checked like a saved one
+  const magIdx = new Map(); if (dec.mag) dec.mag.cols.forEach((c, i) => magIdx.set(c, i));
   let total = 0, done = 0; for (const s of dec.segs) total += s.n;
   for (const sg of dec.segs) {
     const d = sg.data;
     for (let j = 0; j < sg.n; j++) {
-      const o = j * 6;
-      P.add(sg.seq + j, d[o] / ACC_LSB, d[o + 1] / ACC_LSB, d[o + 2] / ACC_LSB, d[o + 3] / GYR_LSB, d[o + 4] / GYR_LSB, d[o + 5] / GYR_LSB);
+      const o = j * 6, seq = sg.seq + j;
+      // the stored reading at each HOP; none stored there means none was held. Between HOPs: unchanged (undefined).
+      let mx, my, mz;
+      if (dec.mag && seq % HOP === 0) {
+        const i = magIdx.get(seq / HOP), v = dec.mag.vals;
+        if (i === undefined) mx = my = mz = 0; else { mx = v[i * 3]; my = v[i * 3 + 1]; mz = v[i * 3 + 2]; }
+      }
+      P.add(seq, d[o] / ACC_LSB, d[o + 1] / ACC_LSB, d[o + 2] / ACC_LSB, d[o + 3] / GYR_LSB, d[o + 4] / GYR_LSB, d[o + 5] / GYR_LSB, mx, my, mz);
       if (++done % chunk === 0) yield done / total;
     }
   }
@@ -426,6 +479,7 @@ function windowFeatures(P, a, b, win, nb) {
 // y left, z up. The accelerometer at rest reads +1 g along the body's up direction.
 const ATT_KP = 1, ATT_KP_FAST = 10, ATT_FAST_S = 0.5, ATT_LP_HZ = 5;          // accel correction gain (rad/s per unit error)
 const ATT_STILL_DPS = 1, ATT_STILL_G = 0.05, ATT_STILL_S = 1, ATT_BIAS_TAU = 1, ATT_BIAS_MAX = 10;
+const ATT_MAG_K = 0.5, ATT_MAG_TOL = 0.25;   // heading pull towards magnetic north (1/s); field strength tolerance
 const v3sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]], v3dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const v3cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const v3norm = a => { const n = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / n, a[1] / n, a[2] / n]; };
@@ -455,12 +509,13 @@ function eulerDeg(q) {
 // ATT_LP_HZ, pulls roll and pitch back towards gravity, with less trust the further |a| is from 1 g. The low-pass
 // matters: raw vibration passes through |a| = 1 g while pointing well away from gravity, and the trust weighting
 // alone would rectify it into a false tilt. Sustained linear acceleration (braking, cornering) still leans the
-// estimate, as it does in any accel-referenced tilt. Heading has no absolute reference (no compass), so it drifts with any leftover gyro bias.
+// estimate, as it does in any accel-referenced tilt. Heading comes from the gyro alone and drifts with any leftover
+// bias, unless magUpdate (below) is fed a calibrated compass reading, which pulls it to magnetic north.
 // Gyro bias is learned while the board is still (gyro steady to within ATT_STILL_DPS and |a| within
 // ATT_STILL_G of 1 g, for ATT_STILL_S); a slow steady turn that meets those limits would be mistaken for bias,
 // so biases beyond ATT_BIAS_MAX are not learned.
 function makeAttitude() {
-  const A = { q: [1, 0, 0, 0], bias: [0, 0, 0], ready: false, fast: 0, still: 0 };
+  const A = { q: [1, 0, 0, 0], bias: [0, 0, 0], ready: false, fast: 0, still: 0, trust: 0, magInit: false, magUsed: false };
   const gm = [0, 0, 0], lp = [0, 0, 1]; let gv = 4 * ATT_STILL_DPS * ATT_STILL_DPS;   // starts "not still"
   A.reset = () => { A.fast = ATT_FAST_S; A.still = 0; gv = 4 * ATT_STILL_DPS * ATT_STILL_DPS; };   // after a gap: keep heading, re-settle tilt quickly
   A.update = function (ax, ay, az, gx, gy, gz, dt) {
@@ -478,6 +533,7 @@ function makeAttitude() {
     const D = Math.PI / 180, w = [(gx - A.bias[0]) * D, (gy - A.bias[1]) * D, (gz - A.bias[2]) * D];
     const kl = 1 - Math.exp(-2 * Math.PI * ATT_LP_HZ * dt); lp[0] += kl * (ax - lp[0]); lp[1] += kl * (ay - lp[1]); lp[2] += kl * (az - lp[2]);
     const ln = Math.hypot(lp[0], lp[1], lp[2]), e = Math.abs(ln - 1), trust = e < 0.1 ? 1 : e > 0.3 ? 0 : (0.3 - e) / 0.2;
+    A.trust = trust;
     if (trust > 0) {
       const v = qrot(qconj(A.q), [0, 0, 1]), c = v3cross([lp[0] / ln, lp[1] / ln, lp[2] / ln], v), kp = (A.fast > 0 ? ATT_KP_FAST : ATT_KP) * trust;
       for (let i = 0; i < 3; i++) w[i] += kp * c[i];
@@ -485,9 +541,130 @@ function makeAttitude() {
     if (A.fast > 0) A.fast -= dt;
     const dq = qmul(A.q, [0, w[0], w[1], w[2]]);
     A.q = qnorm([A.q[0] + 0.5 * dt * dq[0], A.q[1] + 0.5 * dt * dq[1], A.q[2] + 0.5 * dt * dq[2], A.q[3] + 0.5 * dt * dq[3]]);
+    heal();
+  };
+  // A non-finite input (or a bug) must not leave the orientation NaN for good: start again from the next good sample.
+  function heal() {
+    if (Number.isFinite(A.q[0] + A.q[1] + A.q[2] + A.q[3]) && Math.abs(Math.hypot(A.q[0], A.q[1], A.q[2], A.q[3]) - 1) < 1e-3) return;
+    A.q = [1, 0, 0, 0]; A.ready = false; A.magInit = false; A.heals = (A.heals || 0) + 1;
+    for (let i = 0; i < 3; i++) if (!Number.isFinite(A.bias[i])) A.bias[i] = 0;
+    for (let i = 0; i < 3; i++) { if (!Number.isFinite(gm[i])) gm[i] = 0; if (!Number.isFinite(lp[i])) lp[i] = i === 2 ? 1 : 0; }
+    if (!Number.isFinite(gv)) gv = 4 * ATT_STILL_DPS * ATT_STILL_DPS;
+  }
+  // Compass: m is the calibrated field in board axes (uT), field the calibrated strength. The heading turns
+  // (about the vertical only, so tilt is untouched) to bring the field's horizontal part onto world +x,
+  // so world +x is magnetic north. Skipped while the field strength is off by more than ATT_MAG_TOL (a nearby
+  // magnet or motor), while tilt is not trusted, or when the field is nearly vertical. The first good reading
+  // sets the heading outright; after that it is pulled at ATT_MAG_K per second, so gyro drift is removed
+  // without the compass's noise showing.
+  A.magUpdate = function (m, dt, field) {
+    A.magUsed = false;
+    if (!A.ready || A.trust < 0.5) return;
+    const mn = Math.hypot(m[0], m[1], m[2]);
+    if (!(field > 0) || Math.abs(mn / field - 1) > ATT_MAG_TOL) return;
+    const h = qrot(A.q, m), hh = Math.hypot(h[0], h[1]);
+    if (hh < 0.15 * mn) return;
+    const psi = Math.atan2(h[1], h[0]);
+    A.q = qnorm(qmul(qaxis([0, 0, 1], A.magInit ? -Math.max(-1, Math.min(1, ATT_MAG_K * dt)) * psi : -psi), A.q));
+    A.magInit = true; A.magUsed = true;
+    heal();
   };
   return A;
 }
+
+// ---------- compass calibration ----------
+// cal: {off: [3] uT, scale: [3], rot: 3x3 rows (sensor axes -> board axes), field: uT}. raw in LSB.
+function magBody(cal, raw) {
+  const c = [0, 1, 2].map(i => (raw[i] * MAG_UT - cal.off[i]) * cal.scale[i]), R = cal.rot;
+  return [0, 1, 2].map(i => R[i][0] * c[0] + R[i][1] * c[1] + R[i][2] * c[2]);
+}
+function solveLinear(A, b) {                  // Gaussian elimination with partial pivoting; null if singular
+  const n = b.length, M = A.map((r, i) => r.concat([b[i]]));
+  for (let c = 0; c < n; c++) {
+    let p = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    if (Math.abs(M[p][c]) < 1e-12) return null;
+    [M[c], M[p]] = [M[p], M[c]];
+    for (let r = 0; r < n; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+  }
+  return M.map((r, i) => r[n] / r[i]);
+}
+// The 24 rotations that map axes onto axes (signed permutations with determinant +1).
+const AXIS_ROTS = (() => {
+  const out = [], perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  for (const p of perms) for (let s = 0; s < 8; s++) {
+    const R = [0, 1, 2].map(i => { const r = [0, 0, 0]; r[p[i]] = (s >> i) & 1 ? -1 : 1; return r; });
+    const det = R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) - R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0]) + R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
+    if (det > 0) out.push(R);
+  }
+  return out;
+})();
+// From readings taken while the board is turned through every direction: log entries {seq, m: [3] uT (sensor axes),
+// w: [3] gyro dps (board axes)}. Fits an axis-aligned ellipsoid (hard-iron offset, per-axis scale), then picks
+// the axis rotation under which the field turns as the gyro says it should: a field fixed in the world, seen
+// from a board turning at w, changes at dm/dt = m x w. The change is taken over MAG_CAL_WIN seconds with the gyro
+// averaged across it: over one HOP (28 ms) the magnetometer's noise swamps it (on a real hand tumble the best
+// and second-best rotations then fit within 25% of each other; over 0.15 s the best fits ~10x better).
+// R and -R fit equally (the equation is linear in m), which is why only proper rotations are candidates.
+// Returns a cal, or {error} saying what to do.
+const MAG_CAL_WIN = 0.15;
+function magCalibrate(log, fs, win) {
+  win = win || MAG_CAL_WIN;
+  if (log.length < 100) return { error: 'too few compass readings; is the magnetometer running?' };
+  const N = 6, A = Array.from({ length: N }, () => new Float64Array(N)), b = new Float64Array(N);
+  for (const { m } of log) {
+    const row = [m[0] * m[0], m[1] * m[1], m[2] * m[2], m[0], m[1], m[2]];
+    for (let i = 0; i < N; i++) { b[i] += row[i]; for (let j = 0; j < N; j++) A[i][j] += row[i] * row[j]; }
+  }
+  const p = solveLinear(A.map(r => Array.from(r)), Array.from(b));
+  if (!p || p[0] <= 0 || p[1] <= 0 || p[2] <= 0) return { error: 'could not fit the readings; turn the board through every direction' };
+  const off = [0, 1, 2].map(i => -p[i + 3] / (2 * p[i])), G = 1 + [0, 1, 2].reduce((t, i) => t + p[i + 3] * p[i + 3] / (4 * p[i]), 0);
+  if (!(G > 0)) return { error: 'could not fit the readings; turn the board through every direction' };
+  const rad = [0, 1, 2].map(i => Math.sqrt(G / p[i])), field = (rad[0] + rad[1] + rad[2]) / 3;
+  if (field < 15 || field > 100) return { error: 'field strength ' + field.toFixed(0) + ' uT is not the Earth\'s (25-65 uT); move away from magnets and steel' };
+  const lo = [0, 1, 2].map(i => Math.min(...log.map(e => e.m[i]))), hi = [0, 1, 2].map(i => Math.max(...log.map(e => e.m[i])));
+  const short = [0, 1, 2].filter(i => hi[i] - lo[i] < rad[i]);
+  if (short.length) return { error: 'not enough turning: tip the board through more directions (axis ' + short.map(i => 'xyz'[i]).join(', ') + ')' };
+  const scale = rad.map(r => field / r);
+  if (scale.some(s => s < 0.67 || s > 1.5)) return { error: 'the readings are badly distorted; move away from magnets and steel and try again' };
+  let rms = 0;
+  for (const { m } of log) { const u = [0, 1, 2].map(i => (m[i] - off[i]) / rad[i]); rms += (Math.hypot(...u) - 1) ** 2; }
+  rms = Math.sqrt(rms / log.length);
+  if (rms > 0.1) return { error: 'readings scatter too much (' + (rms * 100).toFixed(0) + '%); keep away from magnets and motors' };
+  const D = Math.PI / 180, errs = AXIS_ROTS.map(() => 0);
+  let turned = 0, used = 0;
+  for (let k = 0, j = 0; k < log.length; k++) {
+    const e0 = log[k];
+    if (j <= k) j = k + 1;
+    while (j < log.length && (log[j].seq - e0.seq) / fs < win) j++;
+    if (j >= log.length) break;
+    const e1 = log[j], dt = (e1.seq - e0.seq) / fs;
+    if (dt > win + 0.1) continue;                               // a gap in the readings
+    const c0 = [0, 1, 2].map(i => (e0.m[i] - off[i]) * scale[i]), c1 = [0, 1, 2].map(i => (e1.m[i] - off[i]) * scale[i]);
+    const dm = [0, 1, 2].map(i => (c1[i] - c0[i]) / dt), mid = [0, 1, 2].map(i => (c0[i] + c1[i]) / 2);
+    const w = [0, 0, 0];
+    for (let n = k; n <= j; n++) for (let i = 0; i < 3; i++) w[i] += log[n].w[i] * D / (j - k + 1);
+    turned += Math.hypot(...w) * (log[k + 1] ? (log[k + 1].seq - e0.seq) / fs : 0); used++;
+    AXIS_ROTS.forEach((R, r) => {
+      const rv = v => [0, 1, 2].map(i => R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2]);
+      const a = rv(dm), x = v3cross(rv(mid), w);
+      errs[r] += (a[0] - x[0]) ** 2 + (a[1] - x[1]) ** 2 + (a[2] - x[2]) ** 2;
+    });
+  }
+  if (turned < 4 * Math.PI) return { error: 'not enough turning (' + (turned / D).toFixed(0) + ' deg in all); keep going for longer' };
+  const order = errs.map((e, i) => [e, i]).sort((x, y) => x[0] - y[0]);
+  if (order[0][0] > 0.5 * order[1][0]) return { error: 'could not match the compass axes to the gyro; turn about more than one axis' };
+  return { off, scale, rot: AXIS_ROTS[order[0][1]], field, rms, turnedDeg: turned / D, samples: used };
+}
+// A saved calibration back from storage; null if missing or not usable.
+function parseMagCal(text) {
+  let j; try { j = JSON.parse(text); } catch (e) { return null; }
+  const vec = v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
+  if (!j || !vec(j.off) || !vec(j.scale) || !Number.isFinite(j.field) || j.field <= 0) return null;
+  if (!Array.isArray(j.rot) || j.rot.length !== 3 || !AXIS_ROTS.some(R => R.every((r, i) => vec(j.rot[i]) && r.every((v, k) => v === j.rot[i][k])))) return null;
+  return { off: j.off, scale: j.scale, rot: j.rot, field: j.field };
+}
+// Compass bearing in degrees (clockwise from magnetic north, 0-359) of a view orientation whose yaw is CCW from north.
+function bearingOf(q) { return (Math.round(-qYaw(q) * 180 / Math.PI) % 360 + 360) % 360; }
 
 // The pose the user calls "level, facing forward". up: the body's up vector in that pose (saved with the
 // page, since it depends on how the board is mounted). turn: quarter turns choosing which side of the board
@@ -607,13 +784,16 @@ function samplesCsv(P, a, b) {
   return rows.join('\n') + '\n';
 }
 
-// Synthetic data for ?demo: gravity, a slow reach-and-return motion, and a bump every few seconds.
+// Synthetic data for ?demo: gravity, a slow reach-and-return motion, and a bump every few seconds. The returned
+// samples carry .mag: a magnetometer matching the roll, as a sensor whose axes are (x, -y, -z) of the board's with
+// a hard-iron offset, so the compass needs calibrating as a real one would (the demo's roll alone is not enough).
+const DEMO_FIELD = [22, 0, -42], DEMO_MAG_OFF = [30, -12, 8];   // uT: north and down; offset in sensor axes
 function makeDemo(random) {
   const rand = random || Math.random;       // tests pass a seeded generator so the output is repeatable
   let t = 0, bumpAt = 2500, bumpAmp = 0, bumpT = 0;
   const rnd = () => (rand() - 0.5) * 2;
   return function (n) {
-    const out = new Int16Array(n * 6);
+    const out = new Int16Array(n * 6), mag = new Int16Array(n * 3);
     for (let i = 0; i < n; i++, t++) {
       const s = t / FS, move = 0.15 * Math.sin(2 * Math.PI * 0.25 * s);
       const roll = 30 / (2 * Math.PI * 0.25) * Math.PI / 180 * Math.sin(2 * Math.PI * 0.25 * s);   // the roll the gyro x line below integrates to
@@ -622,7 +802,12 @@ function makeDemo(random) {
       const g = [move + 0.01 * rnd() + b * 0.7, Math.sin(roll) + 0.01 * rnd() + b * 0.5, Math.cos(roll) + 0.01 * rnd() + b * 0.4,
                  30 * Math.cos(2 * Math.PI * 0.25 * s) + rnd() + b * 40, rnd() + b * 25, rnd()];
       for (let k = 0; k < 6; k++) out[i * 6 + k] = Math.max(-32768, Math.min(32767, Math.round(g[k] * (k < 3 ? ACC_LSB : GYR_LSB))));
+      const c = Math.cos(roll), sn = Math.sin(roll), F = DEMO_FIELD;
+      const body = [F[0], c * F[1] + sn * F[2], -sn * F[1] + c * F[2]];          // the field in board axes after rolling
+      const sens = [body[0], -body[1], -body[2]];
+      for (let k = 0; k < 3; k++) mag[i * 3 + k] = Math.round((sens[k] + DEMO_MAG_OFF[k] + 0.3 * rnd()) / MAG_UT);
     }
+    out.mag = mag;
     return out;
   };
 }
@@ -642,11 +827,11 @@ $('keep').value = KEEP_MIN;
 
 function msg(t, ms) { $('msg').textContent = t; msgUntil = Date.now() + (ms || 4000); }
 
-function onFrame(s, samples, count) {
+function onFrame(s, samples, count, mag) {
   st = s;
   if (s.rate > 500 && Math.abs(s.rate - liveP.fs) > 3) liveP.setFs(s.rate);   // measured rate, chip clock is ~1.7% fast
   if (!count) return;
-  liveP.addFrame({ seq: sm.frame(s.seq, liveP.latest) }, samples, count);
+  liveP.addFrame({ seq: sm.frame(s.seq, liveP.latest) }, samples, count, mag);
   if (P === liveP) dirty = true;
 }
 
@@ -665,7 +850,8 @@ async function streamLoop() {
       .catch(() => {});   // a missed re-anchor is harmless; the stream loop reports connection trouble
   }, 30000);
   for (;;) {
-    const parse = makeParser(onFrame);
+    let badVer = null;
+    const parse = makeParser(onFrame, v => { badVer = v; });
     try {
       const { sj, mid } = await timedStatus();   // one snapshot for reboot detection, resume point and clock anchor
       let from = null;
@@ -681,7 +867,14 @@ async function streamLoop() {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       conn = 'live'; backoff = 500;
       const rd = r.body.getReader();
-      for (;;) { const { value, done } = await rd.read(); if (done) break; parse(value); }
+      for (;;) {
+        const { value, done } = await rd.read(); if (done) break; parse(value);
+        if (badVer !== null) {               // firmware newer than this page: retrying would not help
+          rd.cancel().catch(() => {});
+          conn = 'STOPPED: the board sends stream format ' + badVer + ', which this page does not understand. Reload the page';
+          return;
+        }
+      }
       conn = 'reconnecting';
     } catch (e) { conn = 'reconnecting (' + e.message + ')'; }
     await new Promise(res => setTimeout(res, backoff));
@@ -693,7 +886,7 @@ function startDemo() {
   const gen = makeDemo(); let seq = 0; conn = 'DEMO (synthetic data)';
   liveP.anchorWall(0, Date.now());
   $('wifiBtn').disabled = true;
-  setInterval(() => { const n = 45, s = gen(n); onFrame({ seq, rate: FS, ovf: 0, i2c: 0, rssi: 0, imu: true }, s, n); seq += n; }, 40);
+  setInterval(() => { const n = 45, s = gen(n); onFrame({ seq, rate: FS, ovf: 0, i2c: 0, rssi: 0, imu: true, mag: true, ver: 1 }, s, n, s.mag); seq += n; }, 40);
 }
 
 // ---------- formatting ----------
@@ -859,7 +1052,17 @@ function attachChart(c) {
 
 // ---------- drawing ----------
 const DPR = () => devicePixelRatio || 1;
-function setup(c) { const r = DPR(), w = c.clientWidth; if (c.width !== Math.round(w * r)) { c.width = Math.round(w * r); c.height = Math.round(+c.getAttribute('height') * r); } return c.getContext('2d'); }
+// Sizes the canvas's pixels to its displayed width at the screen's pixel ratio. The design height (CSS px) is read
+// from the height attribute once and kept in data-h: setting c.height rewrites that attribute, so reading it again
+// on the next resize multiplied the height by the pixel ratio every time the width changed (on a phone at ~2.8x,
+// a few resizes made a canvas tens of thousands of pixels tall).
+function setup(c) {
+  const r = DPR(), w = c.clientWidth;
+  if (!c.dataset.h) { c.dataset.h = c.getAttribute('height'); c.style.height = c.dataset.h + 'px'; }
+  const pw = Math.round(w * r), ph = Math.round(+c.dataset.h * r);
+  if (c.width !== pw || c.height !== ph) { c.width = pw; c.height = ph; }
+  return c.getContext('2d');
+}
 function niceStep(r) { const p = Math.pow(10, Math.floor(Math.log10(r))), m = r / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
 const TSTEPS = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
 function timeTicks(start, n, want) {
@@ -1003,19 +1206,66 @@ $('vizBtn').onclick = () => setViz(!vizOn);
 function setRef(r) { vizRef = r; if (P === liveP) { vizUp = r.up; vizTurnN = r.turn; saveRef(); } }
 $('vizLevel').onclick = () => {
   const q = vizQ(); if (!q) { msg('no orientation for this moment yet'); return; }
-  setRef(makeRef(q, vizRef ? vizRef.turn : vizTurnN)); msg('this pose is now level, facing forward');
+  setRef(makeRef(q, vizRef ? vizRef.turn : vizTurnN)); msg(compassOn() ? 'this pose is now level; heading comes from the compass' : 'this pose is now level, facing forward');
 };
 $('vizTurn').onclick = () => {
   const q = vizQ(); if (!q) { msg('no orientation for this moment yet'); return; }
   setRef(makeRef(q, ((vizRef ? vizRef.turn : vizTurnN) + 1) % 4, vizRef ? vizRef.up : vizUp));
 };
 $('vizModel').onchange = () => { vizMesh = null; store.set('vizModel', $('vizModel').value); };
-const VIZ_CAM = [-3, -2.2, 1.7], VIZ_TGT = [0, 0, -0.1];
+// Camera directly behind (world -x) and above, so straight into the screen is forward, or magnetic north with the
+// compass: the view matches a phone held facing that way. (It used to sit off to one side, which made a board
+// facing north look turned 36 degrees clockwise on screen.)
+const VIZ_CAM = [-3.4, 0, 2.1], VIZ_TGT = [0, 0, -0.15];
 const vizSide = (v, pos, neg) => Math.abs(v) < 0.5 ? '0°' : Math.abs(v).toFixed(0) + '° ' + (v > 0 ? pos : neg);
+const COMPASS_PTS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+const compassOn = () => !!(P.magCal && P.att.magInit);   // heading from the compass: no yaw offset, north is into the screen
+
+// ---------- compass calibration ----------
+let magCal = null, calRun = null;
+// The one place the compass calibration changes: this page, the live processor, and the browser's storage.
+function setMagCal(cal) {
+  magCal = cal; liveP.magCal = cal; liveP.att.magInit = false; vizRef = null; vizKey = '';
+  store.set('magCal', cal ? JSON.stringify(cal) : '');
+}
+magCal = liveP.magCal = parseMagCal(store.get('magCal'));
+function magButtons() {
+  $('magCal').textContent = calRun ? 'finish now' : magCal ? 'recalibrate compass' : 'calibrate compass';
+  $('magOff').hidden = !magCal || !!calRun;
+}
+function finishCal() {
+  const res = magCalibrate(liveP.calLog || [], liveP.fs);
+  liveP.calLog = null; calRun = null;
+  if (res.error) $('magTxt').textContent = 'Compass not calibrated: ' + res.error + '.';
+  else {
+    setMagCal({ off: res.off, scale: res.scale, rot: res.rot, field: res.field });
+    $('magTxt').textContent = 'Compass calibrated: field ' + res.field.toFixed(0) + ' uT, fit within ' + (res.rms * 100).toFixed(1) + '%, ' + res.turnedDeg.toFixed(0) + ' deg of turning.';
+  }
+  magButtons(); vizKey = '';
+}
+$('magCal').onclick = () => {
+  if (calRun) { finishCal(); return; }
+  if (P !== liveP) { msg('calibrate on live data: close playback first'); return; }
+  if (!st.mag) { msg('the magnetometer is not running (see the status line)'); return; }
+  liveP.calLog = []; calRun = { t0: Date.now() }; magButtons();
+};
+$('magOff').onclick = () => {
+  setMagCal(null);
+  $('magTxt').textContent = 'Compass off: heading is relative to level here.'; magButtons();
+};
+function calTick() {
+  if (!calRun) return;
+  const s = (Date.now() - calRun.t0) / 1000, log = liveP.calLog || [];
+  if (s >= 30) { finishCal(); return; }
+  const span = [0, 1, 2].map(i => log.length ? Math.max(...log.map(e => e.m[i])) - Math.min(...log.map(e => e.m[i])) : 0);
+  $('magTxt').textContent = 'Turn the board slowly through every direction: roll it over, stand it on each end, spin it. ' +
+    (30 - s).toFixed(0) + ' s left. Spread so far (uT): x ' + span[0].toFixed(0) + '  y ' + span[1].toFixed(0) + '  z ' + span[2].toFixed(0) + ' (each should reach 50 or more).';
+}
+magButtons();
 function drawViz() {
   const c = $('cViz'), g = setup(c), W = c.width, H = c.height, q = vizQ();
   const at = vizLive() ? 'live' : P.latest < 0 ? '' : 'at ' + fmtT(P.timeOf(vizSeq()));
-  const key = [q, W, H, $('vizModel').value, vizRef && [vizRef.yaw, vizRef.turn, vizRef.up], at].join('|');
+  const key = [q, W, H, $('vizModel').value, vizRef && [vizRef.yaw, vizRef.turn, vizRef.up], at, compassOn()].join('|');
   if (key === vizKey) return;                 // nothing changed (paused, playback): keep the last picture
   vizKey = key;
   g.clearRect(0, 0, W, H);
@@ -1024,7 +1274,7 @@ function drawViz() {
     if (!vizRef) vizRef = makeRef(q, vizTurnN, vizUp);   // heading zero at the first orientation shown
     const kind = $('vizModel').value;
     if (!vizMesh || vizMesh.kind !== kind) { vizMesh = buildMesh(kind); vizMesh.kind = kind; }
-    const qv = attitudeView(q, vizRef), cam = makeCamera(W, H, VIZ_CAM, VIZ_TGT), z = vizMesh.ground;
+    const qv = attitudeView(q, compassOn() ? Object.assign({}, vizRef, { yaw: 0 }) : vizRef), cam = makeCamera(W, H, VIZ_CAM, VIZ_TGT), z = vizMesh.ground;
     g.lineWidth = DPR(); g.strokeStyle = '#2a313a'; g.beginPath();
     for (let i = -5; i <= 5; i++) {
       for (const [a, b] of [[[i * 0.5, -2.5, z], [i * 0.5, 2.5, z]], [[-2.5, i * 0.5, z], [2.5, i * 0.5, z]]]) {
@@ -1032,6 +1282,9 @@ function drawViz() {
       }
     }
     g.stroke();
+    const nl = cam.project([2.6, 0, z]);       // which way is north (compass) or forward (level here) on the ground
+    g.fillStyle = '#7d8793'; g.font = 11 * DPR() + 'px system-ui,sans-serif'; g.textAlign = 'center';
+    g.fillText(compassOn() ? 'N' : 'forward', nl[0], nl[1] - 4 * DPR()); g.textAlign = 'start';
     const sh = meshShadow(vizMesh, qv).map(cam.project);
     g.fillStyle = 'rgba(0,0,0,0.35)'; g.beginPath(); sh.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.fill();
     g.strokeStyle = 'rgba(0,0,0,0.3)'; g.lineJoin = 'round';
@@ -1040,26 +1293,45 @@ function drawViz() {
       f.pts.forEach((p, i) => i ? g.lineTo(p[0], p[1]) : g.moveTo(p[0], p[1])); g.closePath(); g.fill(); g.stroke();
     }
     const e = eulerDeg(qv);
-    txt = 'roll ' + vizSide(e.roll, 'right', 'left') + '   pitch ' + vizSide(e.pitch, 'nose up', 'nose down') + '\nheading ' + vizSide(e.yaw, 'left', 'right');
+    const b = bearingOf(qv);
+    txt = 'roll ' + vizSide(e.roll, 'right', 'left') + '   pitch ' + vizSide(e.pitch, 'nose up', 'nose down') + '\nheading ' +
+      (compassOn() ? b + '° ' + COMPASS_PTS[Math.round(b / 45) % 8] + ' (magnetic)' + (P.att.magUsed ? '' : ', compass paused: field disturbed')
+                   : vizSide(e.yaw, 'left', 'right') + ' from level here (no compass)');
   }
   if (txt + at !== vizTxt) { vizTxt = txt + at; $('vizTxt').textContent = txt; $('vizAt').textContent = at; }
 }
 setViz(store.get('viz') === '1');
 
-let lastDraw = 0;
+// One failing part must not stop the loop (it used to: an exception skipped the setTimeout below and the whole
+// page froze until reloaded). The error is shown so it can be reported.
+let lastDraw = 0, pageErr = '';
+function noteErr(where, e) {
+  const t = where + ': ' + (e && e.message ? e.message : String(e));
+  if (t !== pageErr) { pageErr = t; console.error(where, e); }
+  msg('page error in ' + t + ' (please screenshot this)', 20000);
+}
+addEventListener('error', e => noteErr('page', e.error || e.message));
+addEventListener('unhandledrejection', e => noteErr('page', e.reason));
 function frame() {
   const t0 = performance.now();
-  if (P.latest >= 0 && (dirty || t0 - lastDraw > 500)) { draw(); lastDraw = t0; dirty = false; }
-  if (vizOn) drawViz();
+  try {
+    if (P.latest >= 0 && (dirty || t0 - lastDraw > 500)) { lastDraw = t0; dirty = false; draw(); }
+  } catch (e) { noteErr('charts', e); }
+  try { if (vizOn) drawViz(); } catch (e) { noteErr('orientation view', e); vizKey = ''; }
+  try { calTick(); } catch (e) { noteErr('compass calibration', e); }
+  try { status(); } catch (e) { noteErr('status line', e); }
+  const cost = performance.now() - t0;
+  setTimeout(() => requestAnimationFrame(frame), Math.max(33, cost * 2));   // back off if drawing gets expensive
+}
+function status() {
   const held = (liveP.latest + 1 - liveP.oldest()) / liveP.fs;
   $('status').textContent = (P === liveP ? conn : 'playback') + (P === liveP && !st.imu && !demo ? '  IMU NOT FOUND' : '') +
     '  rate ' + st.rate + ' Hz  fifo-ovf ' + st.ovf + '  i2c-err ' + st.i2c + (st.rssi ? '  rssi ' + st.rssi + ' dBm' : '') +
+    (st.ver >= 1 ? '  compass ' + (st.mag ? 'ok' : 'NOT RUNNING') : '') +
     '  gaps ' + liveP.gaps + (liveP.gaps ? ' (' + fmtDur(missingSamples(liveP) / liveP.fs) + ' lost)' : '') +
     (board.reboots ? '  board rebooted ' + board.reboots + 'x' : '') +
     (board.fault ? '  LAST RESET: ' + board.reset.toUpperCase() : '') + '  history ' + fmtT(held) + ' of ' + KEEP_MIN + ' min' + (follow ? '' : '  (not following)');
   if (msgUntil && Date.now() > msgUntil) { $('msg').textContent = ''; msgUntil = 0; }
-  const cost = performance.now() - t0;
-  setTimeout(() => requestAnimationFrame(frame), Math.max(33, cost * 2));   // back off if drawing gets expensive
 }
 
 // ---------- save / open / export ----------
@@ -1094,7 +1366,8 @@ $('file').onchange = async () => {
 let replayGen = 0;
 async function reloadPlayback(first) {
   const my = ++replayGen, pb = makeProcessor(Math.max(sessionSpan(pbDec), BLK), null);
-  const over = first ? null : { thr: +$('thr').value, fc: +$('fc').value };
+  // a recording keeps the compass calibration it was made with; older ones borrow this browser's
+  const over = Object.assign(first ? {} : { thr: +$('thr').value, fc: +$('fc').value }, pbDec.meta.magCal || !magCal ? {} : { magCal });
   for (const p of replaySteps(pbDec, pb, 200000, over)) {
     msg('processing ' + Math.round(p * 100) + '%', 60000);
     await new Promise(r => setTimeout(r));

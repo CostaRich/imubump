@@ -2,7 +2,7 @@
 const fs = require('fs'), assert = require('assert');
 const html = fs.readFileSync(__dirname + '/../web/index.html', 'utf8');
 const pure = html.split('// ==PURE-BEGIN==')[1].split('// ==PURE-END==')[0];
-const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, missingSamples, bandEdges, windowFeatures, BLK, HOP, NBIN, makeAttitude, parseMount, qmul, qconj, qrot, qaxis, qFromTo, eulerDeg, makeRef, attitudeView, buildMesh, makeCamera, projectMesh, hull2d, meshShadow};')();
+const M = new Function(pure + '; return {makeParser, makeProcessor, makeDemo, makeFFT, MAGIC, makeSeqMap, rangeMinMax, specMax, makeYScale, logTicks, sessionSegments, encodeSession, decodeSession, sessionSpan, replaySteps, eventsCsv, samplesCsv, listItems, missingSamples, bandEdges, windowFeatures, BLK, HOP, NBIN, makeAttitude, parseMount, magBody, magCalibrate, parseMagCal, bearingOf, AXIS_ROTS, MAG_UT, DEMO_FIELD, DEMO_MAG_OFF, qnorm, qmul, qconj, qrot, qaxis, qFromTo, eulerDeg, makeRef, attitudeView, buildMesh, makeCamera, projectMesh, hull2d, meshShadow};')();
 
 // 1. Parser: build a frame exactly as the firmware does (LE header, BE samples), split it across chunks.
 function frame(seq, samples) {
@@ -19,8 +19,25 @@ const all = Buffer.concat([Buffer.from([1, 2, 3]), f1, f2]);              // jun
 for (let i = 0; i < all.length; i += 5) push(new Uint8Array(all.subarray(i, i + 5)));
 assert.strictEqual(got.length, 2);
 assert.deepStrictEqual(got[0].s, [2048, -2048, 0, 328, -328, 32767]);
-assert.deepStrictEqual(got[0].st, { seq: 100, ovf: 3, i2c: 7, rssi: -61, imu: true, rate: 1000 });
+assert.deepStrictEqual(got[0].st, { seq: 100, ovf: 3, i2c: 7, rssi: -61, imu: true, mag: false, ver: 0, rate: 1000 });
 assert.strictEqual(got[1].n, 0);
+// version 1 (TD-36): 18-byte records with the magnetometer; an unknown version stops the parser with a callback
+function frameV(ver, flagsLow, seq, recs) {
+  const nv = ver === 1 ? 9 : 6, count = recs.length / nv, b = Buffer.alloc(16 + count * nv * 2);
+  b.writeUInt16LE(0x4249, 0); b.writeUInt16LE(count, 2); b.writeUInt32LE(seq, 4); b.writeUInt8(flagsLow | (ver << 4), 13); b.writeUInt16LE(1125, 14);
+  recs.forEach((v, i) => b.writeInt16BE(v, 16 + i * 2));
+  return b;
+}
+const got1 = [], bad = [];
+const push1 = M.makeParser((st, s, n, m) => got1.push({ st, s: Array.from(s), n, m: m && Array.from(m) }), v => bad.push(v));
+const v1 = frameV(1, 3, 200, [1, 2, 3, 4, 5, 6, 100, -200, 300, 7, 8, 9, 10, 11, 12, -1, -2, -3]);
+const all1 = Buffer.concat([v1, frameV(0, 1, 202, [1, 2, 3, 4, 5, 6]), frameV(7, 1, 203, [1, 2, 3, 4, 5, 6]), v1]);
+for (let i = 0; i < all1.length; i += 7) push1(new Uint8Array(all1.subarray(i, i + 7)));
+assert.strictEqual(got1.length, 2, 'frames before the unknown version only');
+assert.deepStrictEqual(got1[0].s, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+assert.deepStrictEqual(got1[0].m, [100, -200, 300, -1, -2, -3]);
+assert.ok(got1[0].st.mag && got1[0].st.imu && got1[0].st.ver === 1);
+assert.strictEqual(got1[1].m, null); assert.deepStrictEqual(bad, [7]);
 console.log('parser ok');
 
 // 2. FFT: a pure 125 Hz tone lands in bin 16 of a 128-point FFT at 1 kHz.
@@ -235,6 +252,11 @@ runAtt(A, 1, () => rollG(10), () => [0, 0, 0]); assert.strictEqual(A.ready, true
 // hard vibration (1.5 g at 140 Hz) on a level board does not tip the estimate
 A = M.makeAttitude(); runAtt(A, 5 * 1125, i => { const b = 1.5 * Math.sin(2 * Math.PI * 140 * i / 1125); return [b, 0.6 * b, 1 + 0.4 * b]; }, () => [0, 0, 0]);
 eu = M.eulerDeg(A.q); near(eu.roll, 0, 3, 'roll under vibration'); near(eu.pitch, 0, 3, 'pitch under vibration');
+// a non-finite reading does not leave the orientation NaN for good
+A = M.makeAttitude(); runAtt(A, 100, () => rollG(10), () => [0, 0, 0]);
+A.update(NaN, 0, 1, 0, 0, 0, 1 / 1125); A.update(0, 0, 1, 1e400, 0, 0, 1 / 1125);
+assert.ok(A.q.every(Number.isFinite) && A.heals >= 1, 'healed: ' + A.q);
+runAtt(A, 1125, () => rollG(10), () => [0, 0, 0]); near(M.eulerDeg(A.q).roll, 10, 1, 'back on track after a bad sample');
 console.log('attitude filter ok');
 
 // 17. Reference ("level here") and forward choice.
@@ -290,3 +312,103 @@ for (const kind of ['buggy', 'plane']) {
 }
 assert.deepStrictEqual(M.hull2d([[0, 0], [2, 0], [1, 1], [2, 2], [0, 2], [1, 0.5]]), [[0, 0], [2, 0], [2, 2], [0, 2]]);
 console.log('mesh + projection ok');
+
+// 20. Compass (TD-36).
+const FIELD_W = [20, 0, -40], FMAG = Math.hypot(...FIELD_W);              // uT in the world: north and down
+const matv = (R, v) => [0, 1, 2].map(i => R[i][0] * v[0] + R[i][1] * v[1] + R[i][2] * v[2]);
+const transpose = R => [0, 1, 2].map(i => [0, 1, 2].map(j => R[j][i]));
+// A board tumbled about all three axes for 30 s; the sensor's axes are S applied to the board's, with soft-iron
+// scale k, a hard-iron offset and noise. Log entries are taken every HOP samples, as the processor does.
+// Like the real AK09916: a new reading every 10 ms (held between), taken ~5 ms late, with 1 uT of noise
+// (uniform +-1.7) on 0.15 uT steps. The first version of the axis check failed on noise like this.
+function tumbleLog(S, k, off, secs, axes) {
+  let q = [1, 0, 0, 0], r = 99, held = null; const rnd = () => (r = (r * 1103515245 + 12345) % 2147483648) / 2147483648 - 0.5, log = [], qs = [];
+  for (let s = 0; s < secs * 1125; s++) {
+    const t = s / 1125, w = [2.6 * Math.sin(1.4 * t), 2.2 * Math.sin(0.86 * t + 1), 3 * Math.sin(0.62 * t + 2)].map((v, i) => axes[i] ? v : 0);
+    qs.push(q);
+    if (s % 11 === 0 && s >= 6) {
+      const mb = M.qrot(M.qconj(qs[s - 6]), FIELD_W);
+      held = matv(S, mb).map((v, i) => Math.round((v * k[i] + off[i] + 3.4 * rnd()) / M.MAG_UT) * M.MAG_UT);
+    }
+    if (s % M.HOP === 0 && held) log.push({ seq: s, m: held, w: w.map(v => v / D2R) });
+    const dq = M.qmul(q, [0, w[0], w[1], w[2]]); q = M.qnorm(q.map((v, i) => v + 0.5 / 1125 * dq[i]));
+  }
+  return log;
+}
+for (const S of [[[1, 0, 0], [0, -1, 0], [0, 0, -1]], [[0, 1, 0], [1, 0, 0], [0, 0, -1]]]) {
+  const cal = M.magCalibrate(tumbleLog(S, [1.05, 0.97, 1.0], [35, -20, 12], 30, [1, 1, 1]), 1125);
+  assert.ok(!cal.error, 'calibrated: ' + cal.error);
+  assert.deepStrictEqual(cal.rot, transpose(S), 'axis rotation found');
+  [35, -20, 12].forEach((o, i) => near(cal.off[i], o, 1, 'hard-iron offset ' + i));
+  near(cal.field, FMAG * (1.05 + 0.97 + 1) / 3, 1, 'field strength');
+  near(cal.scale[0] / cal.scale[1], 0.97 / 1.05, 0.03, 'soft-iron scale');
+  const ok = M.parseMagCal(JSON.stringify(cal)); assert.ok(ok && ok.field === cal.field, 'calibration survives storage');
+}
+assert.ok(M.magCalibrate(tumbleLog([[1, 0, 0], [0, 1, 0], [0, 0, 1]], [1, 1, 1], [0, 0, 0], 30, [0, 0, 1]), 1125).error, 'turning about one axis only is refused');
+assert.ok(/too few/.test(M.magCalibrate([], 1125).error));
+assert.ok(/not the Earth/.test(M.magCalibrate(tumbleLog([[1, 0, 0], [0, -1, 0], [0, 0, -1]], [3.5, 3.5, 3.5], [0, 0, 0], 30, [1, 1, 1]), 1125).error || ''), 'a 156 uT field is refused');
+assert.ok(/distorted/.test(M.magCalibrate(tumbleLog([[1, 0, 0], [0, -1, 0], [0, 0, -1]], [1.8, 0.8, 1], [0, 0, 0], 30, [1, 1, 1]), 1125).error || ''), 'badly unequal axes are refused');
+for (const bad of [null, 'x', '{}', '{"off":[0,0,0],"scale":[1,1,1],"field":40,"rot":[[1,0,0],[0,1,0],[0,0,-1]]}', '{"off":[0,0],"scale":[1,1,1],"field":40,"rot":[[1,0,0],[0,1,0],[0,0,1]]}'])
+  assert.strictEqual(M.parseMagCal(bad), null, 'rejects ' + bad);
+assert.strictEqual(M.AXIS_ROTS.length, 24);
+// A real 30 s hand tumble on the board. Its magnetometer reads the board's (x, -y, -z). Over one HOP the noise
+// hid that (the first version failed here); over the calibration window it is clear.
+const TUM = JSON.parse(fs.readFileSync(__dirname + '/fixtures/tumble-cal.json', 'utf8'));
+const tumLog = TUM.seq.map((sq, i) => ({ seq: sq, m: TUM.m[i], w: TUM.w[i] }));
+const calT = M.magCalibrate(tumLog, TUM.fs);
+assert.ok(!calT.error, 'real tumble calibrates: ' + calT.error);
+assert.deepStrictEqual(calT.rot, [[1, 0, 0], [0, -1, 0], [0, 0, -1]]);
+assert.ok(calT.field > 25 && calT.field < 35 && calT.rms < 0.05, 'real field ' + calT.field + ', fit ' + calT.rms);
+assert.ok(/could not match/.test(M.magCalibrate(tumLog, TUM.fs, 0.001).error || ''), 'a one-HOP window cannot tell the axes apart on real data');
+console.log('compass calibration ok');
+// heading: snaps to the field, follows a turn, ignores a disturbed field
+const ID = { off: [0, 0, 0], scale: [1, 1, 1], rot: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], field: FMAG };
+const mAtYaw = deg => M.qrot(M.qconj(M.qaxis([0, 0, 1], deg * D2R)), FIELD_W);     // field in board axes, nose deg left of north
+A = M.makeAttitude(); runAtt(A, 10, () => rollG(0), () => [0, 0, 0]);
+A.magUpdate(mAtYaw(60), 32 / 1125, FMAG); near(M.eulerDeg(A.q).yaw, 60, 0.01, 'heading snaps to the compass');
+for (let i = 0; i < 1125; i++) { A.update(0, 0, 1, 0, 0, 90, 1 / 1125); if (i % 32 === 31) A.magUpdate(mAtYaw(60 + 90 * (i + 1) / 1125), 32 / 1125, FMAG); }
+near(M.eulerDeg(A.q).yaw, 150, 1, 'heading follows a turn');
+const yk = M.eulerDeg(A.q).yaw;
+for (let i = 0; i < 200; i++) A.magUpdate(mAtYaw(0).map(v => 2 * v), 32 / 1125, FMAG);
+near(M.eulerDeg(A.q).yaw, yk, 1e-9, 'a field twice as strong is ignored');
+A.magUpdate(mAtYaw(150), 32 / 1125, FMAG); assert.ok(A.magUsed, 'used again once the field is normal');
+const yv = M.eulerDeg(A.q).yaw; A.magUpdate(M.qrot(M.qconj(A.q), [0.5, 0, -FMAG]).map(v => v * FMAG / Math.hypot(0.5, FMAG)), 32 / 1125, FMAG);
+assert.ok(!A.magUsed && M.eulerDeg(A.q).yaw === yv, 'a nearly vertical field leaves heading alone');
+// gyro drift is pulled out: a 2 deg/s heading error from the gyro settles near the compass, not 60 deg off
+A = M.makeAttitude(); runAtt(A, 10, () => rollG(0), () => [0, 0, 0]); A.magUpdate(mAtYaw(0), 32 / 1125, FMAG);
+for (let i = 0; i < 30 * 1125; i++) { A.update(0, 0, 1, 0.3, 0.2, 2 + 0.3 * Math.sin(i), 1 / 1125); if (i % 32 === 31) A.magUpdate(mAtYaw(0), 32 / 1125, FMAG); }
+near(M.eulerDeg(A.q).yaw, 0, 5, 'compass holds heading against gyro drift');
+assert.strictEqual(M.bearingOf(M.qaxis([0, 0, 1], -90 * D2R)), 90, 'nose right of north is east');
+assert.strictEqual(M.bearingOf(M.qaxis([0, 0, 1], 30 * D2R)), 330);
+console.log('compass heading ok');
+// processor: the demo board (sensor axes x,-y,-z with an offset) with the matching calibration reads north throughout
+const PD = M.makeProcessor(30000); PD.thr = 99;
+PD.magCal = { off: M.DEMO_MAG_OFF, scale: [1, 1, 1], rot: [[1, 0, 0], [0, -1, 0], [0, 0, -1]], field: Math.hypot(...M.DEMO_FIELD) };
+seed = 4242; const gD = M.makeDemo(lcg), dD = gD(20000);
+PD.addFrame({ seq: 0 }, dD, 20000, dD.mag);
+assert.ok(PD.att.magInit, 'compass in use');
+for (const s of [5000, 10000, 15000, 19968]) near(M.eulerDeg(PD.attAt(s)).yaw, 0, 3, 'demo heading north at ' + s);
+assert.deepStrictEqual(PD.magAt(19968 / M.HOP), Array.from(dD.mag.subarray(19968 * 3, 19968 * 3 + 3)), 'raw reading kept per HOP');
+// session round trip with the magnetometer block: replay reproduces the orientation exactly
+const fileD = concat(M.encodeSession(PD)), decD = M.decodeSession(fileD);
+assert.ok(decD.mag && decD.mag.cols.length === Math.floor(19999 / M.HOP) + 1, 'magnetometer block: ' + (decD.mag && decD.mag.cols.length));
+assert.deepStrictEqual(decD.meta.magCal, PD.magCal);
+const PDR = M.makeProcessor(M.sessionSpan(decD)); for (const _ of M.replaySteps(decD, PDR, 5000)) {}
+for (const s of [3200, 12000, 19968]) assert.deepStrictEqual(PDR.attAt(s), PD.attAt(s), 'replayed orientation at ' + s);
+assert.throws(() => M.decodeSession(fileD.slice(0, fileD.byteLength - 4)), /truncated/);
+// a bad magnetometer block count or hop is refused
+function withMeta(file, patch) {
+  const dv = new DataView(file), jl = dv.getUint32(8, true), meta = JSON.parse(new TextDecoder().decode(new Uint8Array(file, 12, jl)));
+  patch(meta);
+  const j = new TextEncoder().encode(JSON.stringify(meta)), head = new Uint8Array(12); head.set(new Uint8Array(file, 0, 12)); new DataView(head.buffer).setUint32(8, j.length, true);
+  return concat([head.buffer, j, new Uint8Array(j.length % 2), new Uint8Array(file, 12 + jl + (jl % 2))]);
+}
+assert.strictEqual(M.decodeSession(withMeta(fileD, () => {})).mag.cols.length, decD.mag.cols.length, 'patching helper keeps the file valid');
+for (const [what, patch] of [['negative count', m => { m.mag.n = -1; }], ['fractional count', m => { m.mag.n = 1.5; }], ['other hop', m => { m.mag.hop = 16; }]])
+  assert.throws(() => M.decodeSession(withMeta(fileD, patch)), /magnetometer block|hop/, what + ' refused');
+// a file's calibration is checked like a saved one
+const decBad = M.decodeSession(fileD); decBad.meta.magCal = { off: [0, 0], scale: 'x' };
+const PBad = M.makeProcessor(M.sessionSpan(decBad)); for (const _ of M.replaySteps(decBad, PBad, 1e9)) {}
+assert.strictEqual(PBad.magCal, null, 'malformed calibration in a file is ignored');
+const fileN = concat(M.encodeSession(PF)); assert.strictEqual(M.decodeSession(fileN).mag, null, 'no block without readings');
+console.log('compass processor + session ok');

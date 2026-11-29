@@ -1,4 +1,4 @@
-// imubump: ICM-20948 at 1125 Hz (accel + gyro) on an ESP32-S3, buffered in PSRAM and streamed
+// imubump: ICM-20948 at 1125 Hz (accel + gyro, plus its AK09916 magnetometer at 100 Hz) on an ESP32-S3, buffered in PSRAM and streamed
 // over plain HTTP to a self-contained web page that graphs it and flags bumps.
 //
 // Endpoints:  /                page (web/index.html, embedded at build time)
@@ -13,9 +13,13 @@
 //
 // FRAME FORMAT (one frame = 16-byte little-endian header + count records):
 //   u16 magic 0x4249 | u16 count | u32 seq of first record | u16 fifo overflows |
-//   u16 i2c errors | i8 rssi | u8 flags (bit0 = IMU running) | u16 measured rate Hz
-//   record = 12 bytes, raw sensor order, BIG-endian int16: ax ay az gx gy gz
-//   count == 0 is a keepalive carrying only status.
+//   u16 i2c errors | i8 rssi | u8 flags | u16 measured rate Hz
+//   flags: bit0 = IMU running, bit1 = magnetometer running, bits 4-7 = frame version (FRAME_VERSION)
+//   version 0 (before TD-36): record = 12 bytes, BIG-endian int16 ax ay az gx gy gz
+//   version 1: record = 18 bytes, BIG-endian int16 ax ay az gx gy gz mx my mz. m* is the latest
+//              magnetometer reading (raw sensor axes, 0.15 uT/LSB), held between its 100 Hz updates;
+//              0 0 0 means no valid reading.
+//   count == 0 is a keepalive carrying only status. A page must refuse versions it does not know.
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -55,7 +59,7 @@ static const size_t PASS_BUF = 65;          // 64-char passphrase / hex PSK + NU
 // ---------- ICM-20948 registers (bank << 8 | address) ----------
 enum : uint16_t {
   B0_WHO_AM_I = 0x000, B0_USER_CTRL = 0x003, B0_PWR_MGMT_1 = 0x006, B0_PWR_MGMT_2 = 0x007,
-  B0_INT_STATUS_2 = 0x01B, B0_FIFO_EN_1 = 0x066, B0_FIFO_EN_2 = 0x067, B0_FIFO_RST = 0x068, B0_FIFO_MODE = 0x069,
+  B0_INT_PIN_CFG = 0x00F, B0_INT_STATUS_2 = 0x01B, B0_FIFO_EN_1 = 0x066, B0_FIFO_EN_2 = 0x067, B0_FIFO_RST = 0x068, B0_FIFO_MODE = 0x069,
   B0_FIFO_COUNTH = 0x070, B0_FIFO_R_W = 0x072,
   B2_GYRO_SMPLRT_DIV = 0x200, B2_GYRO_CONFIG_1 = 0x201, B2_ODR_ALIGN_EN = 0x209,
   B2_ACCEL_SMPLRT_DIV_1 = 0x210, B2_ACCEL_SMPLRT_DIV_2 = 0x211, B2_ACCEL_CONFIG = 0x214,
@@ -63,16 +67,22 @@ enum : uint16_t {
 static const uint8_t REG_BANK_SEL = 0x7F;   // present in every bank
 static const uint8_t ICM20948_ID = 0xEA;
 static const int REC = 12;                  // bytes per FIFO record: accel xyz + gyro xyz, big-endian
+static const int RING_REC = 18;             // ring and stream record: the FIFO record + magnetometer xyz, big-endian
+static const uint8_t FRAME_VERSION = 1;     // see FRAME FORMAT
+// AK09916 magnetometer, reached directly on our I2C bus once the ICM is in bypass mode (datasheet AK09916C).
+static const uint8_t MAG_ADDR = 0x0C, MAG_WIA2 = 0x01, MAG_WIA2_ID = 0x09, MAG_ST1 = 0x10, MAG_CNTL2 = 0x31, MAG_CNTL3 = 0x32;
+static const uint8_t MAG_MODE_100HZ = 0x08;   // CNTL2 continuous measurement mode 4
 static const float RATE_HZ = 1125.0f;       // 1.125 kHz / (1 + 0)
 static const float ACC_LSB_PER_G = 2048.0f; // +-16 g
 static const float GYR_LSB_PER_DPS = 32.8f; // +-1000 dps
+static const float MAG_UT_PER_LSB = 0.15f;  // AK09916
 
 // ---------- ring buffer (PSRAM) ----------
 static uint8_t *g_ring = nullptr;
 static uint32_t g_cap = 0;                  // records
 static std::atomic<uint32_t> g_head{0};     // total records ever written
 static const uint32_t SAFE = 2000;          // readers stay this far behind the overwrite point
-static const uint32_t RING_SECONDS = 120;    // PSRAM ring; 10 s fallback in internal RAM
+static const uint32_t RING_SECONDS = 120;    // PSRAM ring; 6 s fallback in internal RAM
 static const uint32_t BACKFILL = (uint32_t)(2 * RATE_HZ);   // what a new stream gets if it does not ask
 static const size_t FRAME_HDR = 16;
 static const uint16_t FRAME_MAGIC = 0x4249;
@@ -81,6 +91,9 @@ static const uint16_t FRAME_MAGIC = 0x4249;
 static uint8_t g_addr = 0;
 static uint8_t g_who = 0;
 static volatile bool g_imu_ok = false;
+static std::atomic<bool> g_mag_ok{false};   // written by the IMU task, read by the HTTP tasks
+static std::atomic<uint16_t> g_mag_err{0};
+static uint8_t g_magBE[6];                  // latest magnetometer reading, big-endian (IMU task only)
 static std::atomic<uint16_t> g_overflows{0}, g_i2c_err{0}, g_rate{0};   // written by the IMU task only
 static std::atomic<int> g_streams{0};
 static std::atomic<uint32_t> g_skipped{0};   // records stream readers skipped because the ring overwrote them
@@ -90,12 +103,23 @@ static bool g_resetFault = false;              // last reset was a crash, watchd
 // ---------- I2C helpers ----------
 static uint8_t g_bank = 0xFF;
 
-static bool rawWr(uint8_t reg, uint8_t v) {
-  Wire.beginTransmission(g_addr);
+static bool devWr(uint8_t addr, uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(addr);
   Wire.write(reg);
   Wire.write(v);
   return Wire.endTransmission() == 0;
 }
+
+static bool devRd(uint8_t addr, uint8_t reg, uint8_t *buf, uint8_t n) {
+  Wire.beginTransmission(addr);
+  Wire.write(reg);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom(addr, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+  return true;
+}
+
+static bool rawWr(uint8_t reg, uint8_t v) { return devWr(g_addr, reg, v); }
 
 static bool bank(uint8_t b) {
   if (b == g_bank) return true;
@@ -106,15 +130,7 @@ static bool bank(uint8_t b) {
 
 static bool wr(uint16_t reg, uint8_t v) { return bank(reg >> 8) && rawWr(reg & 0xFF, v); }
 
-static bool rd(uint16_t reg, uint8_t *buf, uint8_t n) {
-  if (!bank(reg >> 8)) return false;
-  Wire.beginTransmission(g_addr);
-  Wire.write((uint8_t)(reg & 0xFF));
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(g_addr, n) != n) return false;
-  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
-  return true;
-}
+static bool rd(uint16_t reg, uint8_t *buf, uint8_t n) { return bank(reg >> 8) && devRd(g_addr, reg & 0xFF, buf, n); }
 
 static bool fifoReset() {
   return wr(B0_FIFO_RST, 0x1F) && wr(B0_FIFO_RST, 0x00);
@@ -157,6 +173,68 @@ static bool imuInit() {
   return ok;
 }
 
+// Bypass mode joins the ICM's auxiliary bus (where the AK09916 sits) to ours; the ICM's own I2C master
+// must be off, which imuInit leaves it (USER_CTRL bit 5 clear). An IMU reset turns bypass off again,
+// so this runs after every imuInit.
+static void magClear() { memset(g_magBE, 0, sizeof g_magBE); }   // streams "no valid reading"
+
+static bool magInit() {
+  magClear();
+  uint8_t id = 0;
+  if (!wr(B0_INT_PIN_CFG, 0x02)) return false;
+  delay(2);
+  if (!devRd(MAG_ADDR, MAG_WIA2, &id, 1) || id != MAG_WIA2_ID) {
+    Serial.printf("Magnetometer: no AK09916 at 0x%02X (id 0x%02X)\n", MAG_ADDR, id);
+    return false;
+  }
+  if (!devWr(MAG_ADDR, MAG_CNTL3, 0x01)) return false;   // soft reset
+  delay(10);
+  return devWr(MAG_ADDR, MAG_CNTL2, MAG_MODE_100HZ);
+}
+
+// Magnetometer state, owned by the IMU task (it shares the I2C bus with the FIFO reads).
+static const uint32_t MAG_PERIOD_MS = 10;       // the AK09916 measures at 100 Hz
+static const uint32_t MAG_RETRY_MS = 5000;      // retry a missing magnetometer this often
+static const uint32_t MAG_MAX_CONSEC_ERR = 20;  // more failed reads in a row than this: treat it as gone and retry
+static const uint32_t MAG_STALE_MS = 200;       // no new measurement for this long: stream "no reading", not an old one
+static const uint32_t MAG_DEAD_MS = 1000;       // ... and after this long, restart it (re-arms continuous mode)
+static uint32_t g_magT = 0, g_magRetryT = 0, g_magConsecErr = 0, g_magNewT = 0;
+
+static void magStart() {
+  g_mag_ok = magInit();
+  g_magConsecErr = 0;
+  g_magRetryT = g_magNewT = millis();
+}
+
+// One step of the magnetometer: a read every MAG_PERIOD_MS while it runs, a retry every MAG_RETRY_MS while it
+// does not. Unsigned millis() differences stay correct across the 49-day wrap.
+static void magPoll(uint32_t now) {
+  if (g_mag_ok) {
+    if (now - g_magT < MAG_PERIOD_MS) return;
+    g_magT = now;
+    uint8_t r[9];                           // ST1..ST2 in one read; reading ST2 releases the data lock
+    if (devRd(MAG_ADDR, MAG_ST1, r, sizeof r)) {
+      g_magConsecErr = 0;
+      MagRead got = magDecode(r, g_magBE);
+      if (got == MAG_NEW) g_magNewT = now;
+      else if (got == MAG_OVERFLOW) magClear();   // a strong magnet: no valid reading
+      else if (now - g_magNewT > MAG_DEAD_MS) {                            // answering, but not measuring
+        g_mag_ok = false; magClear(); g_magRetryT = now - MAG_RETRY_MS;   // restart at once
+        Serial.println("Magnetometer: no new data, restarting it");
+      } else if (now - g_magNewT > MAG_STALE_MS) magClear();
+    } else {
+      g_mag_err++;
+      if (++g_magConsecErr > MAG_MAX_CONSEC_ERR) {
+        g_mag_ok = false; magClear(); g_magRetryT = now;
+        Serial.println("Magnetometer: too many errors");
+      }
+    }
+  } else if (now - g_magRetryT >= MAG_RETRY_MS) {
+    magStart();
+    if (g_mag_ok) Serial.println("Magnetometer running: 100 Hz");
+  }
+}
+
 // ---------- IMU task: drain FIFO into the ring, core 1 ----------
 static void imuTask(void *) {
   esp_task_wdt_add(nullptr);                // a hung IMU loop reboots the board (5 s) instead of going quiet
@@ -171,6 +249,8 @@ static void imuTask(void *) {
         g_imu_ok = true;
         consecErr = 0;
         Serial.println("IMU running: 1125 Hz accel+gyro");
+        magStart();
+        Serial.println(g_mag_ok ? "Magnetometer running: 100 Hz" : "Magnetometer not running; retrying every 5 s");
       } else {
         // Wire test: with only the S3's weak pull-down, a pin reads HIGH only if the IMU board's
         // pull-up resistor (powered from its 3V3) is actually connected to it.
@@ -195,6 +275,7 @@ static void imuTask(void *) {
         continue;
       }
     }
+    magPoll(millis());
     uint8_t cnt[2];
     if (!rd(B0_FIFO_COUNTH, cnt, 2)) {
       g_i2c_err++;
@@ -219,7 +300,11 @@ static void imuTask(void *) {
       uint8_t take = n > 10 ? 10 : n;
       if (!rd(B0_FIFO_R_W, chunk, take * REC)) { failed = true; break; }
       uint32_t h = g_head.load(std::memory_order_relaxed);
-      for (uint8_t i = 0; i < take; i++) memcpy(g_ring + ((h + i) % g_cap) * REC, chunk + i * REC, REC);
+      for (uint8_t i = 0; i < take; i++) {
+        uint8_t *d = g_ring + ((h + i) % g_cap) * RING_REC;
+        memcpy(d, chunk + i * REC, REC);
+        memcpy(d + REC, g_magBE, sizeof g_magBE);
+      }
       g_head.store(h + take, std::memory_order_release);
       n -= take;
       rateCount += take;
@@ -275,7 +360,7 @@ static void sendText(WiFiClient &c, const char *status, const char *type, const 
 static void fillHeader(uint8_t *b, uint16_t count, uint32_t seq) {
   int8_t rssi = WiFi.status() == WL_CONNECTED ? (int8_t)WiFi.RSSI() : 0;   // station link only
   uint16_t magic = FRAME_MAGIC, ovf = g_overflows, ie = g_i2c_err, rate = g_rate;
-  uint8_t flags = g_imu_ok ? 1 : 0;
+  uint8_t flags = (g_imu_ok ? 1 : 0) | (g_mag_ok ? 2 : 0) | (FRAME_VERSION << 4);
   memcpy(b + 0, &magic, 2); memcpy(b + 2, &count, 2); memcpy(b + 4, &seq, 4);
   memcpy(b + 8, &ovf, 2); memcpy(b + 10, &ie, 2); b[12] = (uint8_t)rssi; b[13] = flags; memcpy(b + 14, &rate, 2);
 }
@@ -291,7 +376,7 @@ static void streamTask(void *arg) {
   c.setNoDelay(true);
   c.print("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
   const int MAXF = 250;
-  uint8_t *buf = (uint8_t *)malloc(FRAME_HDR + MAXF * REC);
+  uint8_t *buf = (uint8_t *)malloc(FRAME_HDR + MAXF * RING_REC);
   uint32_t head = g_head.load(std::memory_order_acquire);
   uint32_t r = a->hasFrom ? a->from : (head > BACKFILL ? head - BACKFILL : 0);
   uint32_t lastSend = 0;
@@ -317,8 +402,8 @@ static void streamTask(void *arg) {
     }
     uint16_t n = avail > MAXF ? MAXF : avail;
     fillHeader(buf, n, r);
-    for (uint16_t i = 0; i < n; i++) memcpy(buf + FRAME_HDR + i * REC, g_ring + ((r + i) % g_cap) * REC, REC);
-    if (!writeAll(c, buf, FRAME_HDR + n * REC, false)) break;
+    for (uint16_t i = 0; i < n; i++) memcpy(buf + FRAME_HDR + i * RING_REC, g_ring + ((r + i) % g_cap) * RING_REC, RING_REC);
+    if (!writeAll(c, buf, FRAME_HDR + n * RING_REC, false)) break;
     r += n;
     lastSend = now;
     vTaskDelay(1);                          // a backfill sends frames back to back; yield so the task watchdog stays fed
@@ -342,9 +427,10 @@ static void serveCsv(WiFiClient &c, long secs) {
   if (want > maxRec) want = maxRec;
   uint32_t start = head - want;
   c.printf("HTTP/1.1 200 OK\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"imubump-%lu.csv\"\r\n"
-           "Cache-Control: no-store\r\nConnection: close\r\n\r\nseq,t_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps\n",
+           "Cache-Control: no-store\r\nConnection: close\r\n\r\nseq,t_s,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,mx_uT,my_uT,mz_uT\n",
            (unsigned long)start);
   char out[2048];
+  const size_t CSV_ROW_MAX = 200;           // longest row (and the truncation note) with room to spare: flush before this
   size_t len = 0;
   for (uint32_t s = start; s < head; s++) {
     if ((s & 255) == 0) {                   // still ahead of the overwrite point?
@@ -355,13 +441,17 @@ static void serveCsv(WiFiClient &c, long secs) {
         break;
       }
     }
-    const uint8_t *p = g_ring + (s % g_cap) * REC;
-    int16_t v[6];
-    for (int k = 0; k < 6; k++) v[k] = (int16_t)((p[2 * k] << 8) | p[2 * k + 1]);
-    len += snprintf(out + len, sizeof(out) - len, "%lu,%.3f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f\n", (unsigned long)s, s / RATE_HZ,
+    const uint8_t *p = g_ring + (s % g_cap) * RING_REC;
+    int16_t v[9];
+    for (int k = 0; k < 9; k++) v[k] = (int16_t)((p[2 * k] << 8) | p[2 * k + 1]);
+    len += snprintf(out + len, sizeof(out) - len, "%lu,%.3f,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f", (unsigned long)s, s / RATE_HZ,
                     v[0] / ACC_LSB_PER_G, v[1] / ACC_LSB_PER_G, v[2] / ACC_LSB_PER_G,
                     v[3] / GYR_LSB_PER_DPS, v[4] / GYR_LSB_PER_DPS, v[5] / GYR_LSB_PER_DPS);
-    if (len > sizeof(out) - 100) {
+    if (v[6] || v[7] || v[8])               // all zero: no valid magnetometer reading, leave the fields empty
+      len += snprintf(out + len, sizeof(out) - len, ",%.2f,%.2f,%.2f\n", v[6] * MAG_UT_PER_LSB, v[7] * MAG_UT_PER_LSB, v[8] * MAG_UT_PER_LSB);
+    else len += snprintf(out + len, sizeof(out) - len, ",,,\n");
+    if (len >= sizeof(out)) len = sizeof(out) - 1;   // snprintf returns the full length even when it truncated
+    if (len > sizeof(out) - CSV_ROW_MAX) {
       if (!writeAll(c, (uint8_t *)out, len)) return;
       len = 0;
       vTaskDelay(1);                        // formatting 100k rows is seconds of CPU: let core 0's idle task run
@@ -554,12 +644,12 @@ static void serveStatus(WiFiClient &c) {
            "\"i2c_errors\":%u,\"streams\":%d,\"rssi\":%d,\"psram\":%s,\"uptime_s\":%lu,"
            "\"ap_ssid\":\"%s\",\"ap_ip\":\"%s\",\"ap_clients\":%u,"
            "\"sta_state\":\"%s\",\"sta_ssid\":\"%s\",\"sta_ip\":\"%s\",\"sta_detail\":%d,\"hostname\":\"%s\","
-           "\"reset_reason\":\"%s\",\"reset_fault\":%s,\"stream_skipped\":%lu}",
+           "\"reset_reason\":\"%s\",\"reset_fault\":%s,\"stream_skipped\":%lu,\"mag_ok\":%s,\"mag_errors\":%u}",
            g_imu_ok ? "true" : "false", g_addr, g_who, (unsigned)g_rate.load(), (unsigned long)g_head.load(), (unsigned long)(g_cap / RATE_HZ),
            (unsigned)g_overflows.load(), (unsigned)g_i2c_err.load(), g_streams.load(), up ? WiFi.RSSI() : 0, psramFound() ? "true" : "false",
            (unsigned long)(millis() / 1000), AP_SSID, WiFi.softAPIP().toString().c_str(), WiFi.softAPgetStationNum(),
            STA_NAMES[g_sta], esc, up ? WiFi.localIP().toString().c_str() : "", g_staDetail, HOSTNAME,
-           g_resetReason, g_resetFault ? "true" : "false", (unsigned long)g_skipped.load());
+           g_resetReason, g_resetFault ? "true" : "false", (unsigned long)g_skipped.load(), g_mag_ok ? "true" : "false", (unsigned)g_mag_err.load());
   sendText(c, "200 OK", "application/json", js);
 }
 
@@ -669,13 +759,13 @@ void setup() {
                  why == ESP_RST_BROWNOUT || why == ESP_RST_EFUSE || why == ESP_RST_PWR_GLITCH || why == ESP_RST_CPU_LOCKUP;
   Serial.printf("\nimubump starting (last reset: %s)\n", g_resetReason);
   if (psramFound()) {
-    g_cap = (uint32_t)(RING_SECONDS * RATE_HZ);   // 1.6 MB
-    g_ring = (uint8_t *)ps_malloc((size_t)g_cap * REC);
+    g_cap = (uint32_t)(RING_SECONDS * RATE_HZ);   // 2.4 MB
+    g_ring = (uint8_t *)ps_malloc((size_t)g_cap * RING_REC);
   }
   if (!g_ring) {
-    g_cap = (uint32_t)(10 * RATE_HZ);       // fallback in internal RAM
-    g_ring = (uint8_t *)malloc((size_t)g_cap * REC);
-    Serial.println("WARNING: no PSRAM, ring buffer is only 10 s. Check the board profile is N16R8.");
+    g_cap = (uint32_t)(6 * RATE_HZ);        // fallback in internal RAM (121 kB)
+    g_ring = (uint8_t *)malloc((size_t)g_cap * RING_REC);
+    Serial.println("WARNING: no PSRAM, ring buffer is only 6 s. Check the board profile is N16R8.");
   }
   Serial.printf("Ring buffer: %lu s\n", (unsigned long)(g_cap / RATE_HZ));
   startWifi();
@@ -688,8 +778,9 @@ void loop() {
   static uint32_t t = 0;
   if (millis() - t > 5000) {
     t = millis();
-    Serial.printf("imu=%s rate=%u Hz head=%lu overflows=%u i2c_err=%u streams=%d wifi=%s\n", g_imu_ok ? "ok" : "MISSING", (unsigned)g_rate.load(),
-                  (unsigned long)g_head.load(), (unsigned)g_overflows.load(), (unsigned)g_i2c_err.load(), g_streams.load(), STA_NAMES[g_sta]);
+    Serial.printf("imu=%s rate=%u Hz head=%lu overflows=%u i2c_err=%u mag=%s mag_err=%u streams=%d wifi=%s\n", g_imu_ok ? "ok" : "MISSING", (unsigned)g_rate.load(),
+                  (unsigned long)g_head.load(), (unsigned)g_overflows.load(), (unsigned)g_i2c_err.load(), g_mag_ok ? "ok" : "off", (unsigned)g_mag_err.load(),
+                  g_streams.load(), STA_NAMES[g_sta]);
   }
   delay(50);
 }

@@ -4,3 +4,5 @@ src/index_html.h
 private/
 reviews/
 .claude/
+.DS_Store
+imgs/

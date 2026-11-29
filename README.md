@@ -80,7 +80,7 @@ single self-contained web page. The page does the analysis and shows it several 
   197 Hz, both below the 562 Hz Nyquist limit of the 1125 Hz sample rate. That keeps
   high-frequency ringing from folding back as fake low-frequency content.
 - **Current part.** The ICM-20948 is TDK's successor to the MPU-9250, which TDK has
-  discontinued. It also has a magnetometer (AK09916), which this project doesn't use yet.
+  discontinued. It also has a magnetometer (AK09916), read at 100 Hz for the compass heading.
 - **SparkFun breakout.** It runs at 3.3 V like the ESP32, so there's no level shifting. It
   has I2C pull-ups on board, and its default address is 0x69. The Qwiic connectors
   allow a solderless connection; here it is soldered to headers for a rigid joint that
@@ -139,9 +139,14 @@ is Arduino 2.x and will not build this. Board profile `esp32-s3-devkitc1-n16r8`.
     pio run -t upload
     pio device monitor
 
-If an upload to the running board fails with "No serial data received", put it into the
-bootloader with a 1200-baud open of its port. It then shows up as a different
-`/dev/cu.usbmodem*` port, and the upload goes there.
+Uploads need no buttons. The firmware uses the S3's hardware USB-Serial/JTAG (`ARDUINO_USB_MODE=1`),
+so esptool can reset it into the bootloader and the port keeps its name, and a watchdog reset
+afterwards starts the new firmware (an RTS reset leaves this board in the bootloader). On that port
+RTS and DTR drive the chip's reset and boot pins: a serial program that raises them when it opens
+the port holds the board in reset or restarts it into the bootloader ("waiting for download" in
+the log). `pio device monitor` is set to leave them low. Even so, opening the port restarts the
+board into its firmware (as on a classic Arduino), which clears its 120 s buffer. If a board running older firmware
+(before 2026-11-29) will not take an upload, hold BOOT, tap RESET, release BOOT, then upload.
 
 ## Use
 
@@ -174,15 +179,22 @@ so you can check the page without the board.
   hour). **open** plays one back; in playback, changing threshold or high-pass re-runs
   detection on the whole file. Live collection continues meanwhile.
 - **visualize** (v) shows which way the board is pointing as a small 3D buggy or plane. The gyro
-  carries the motion and gravity corrects the tilt, so roll and pitch hold steady; heading has no
-  compass and drifts slowly. Hold the board in its normal pose and press **level here**: that pose
+  carries the motion and gravity corrects the tilt, so roll and pitch hold steady; heading drifts
+  slowly unless the compass is calibrated (below). Hold the board in its normal pose and press **level here**: that pose
   becomes level and facing forward. If tipping the board's front down rolls the model instead of
   dipping its nose, press **turn 90°** until it dips. Both are remembered by the browser. Gyro bias
   is learned whenever the board sits still for a second or two. Sustained acceleration (braking,
   cornering) leans the model, as it does any tilt estimate referenced to gravity. When the view is
   not following live (and in playback), the model shows the moment under the white line on the charts.
+- **compass**: press **calibrate compass** and spend 30 s turning the board through every
+  direction (roll it over, stand it on each end, spin it), away from magnets, steel and motors.
+  The page learns the magnetometer's offsets and how its axes sit against the gyro's, and from then
+  on heading is magnetic (not true) north, shown as a bearing, with north into the screen. While the field
+  strength is off by more than 25% (a magnet, a motor, a steel desk) the compass is ignored
+  and the gyro carries the heading. Calibrate again after mounting the board somewhere new:
+  nearby steel moves the offsets. Saved sessions keep the magnetometer readings and the calibration.
 - **csv view** exports the samples in view (up to 15 min), **csv bumps** the bump list.
-  The board's own `/csv?s=N` gives the last N s of its 120 s buffer.
+  The board's own `/csv?s=N` gives the last N s of its 120 s buffer, magnetometer included (µT, raw sensor axes).
 - **mark** (or `m`) drops a blue line and a blue entry in the side list, e.g. when a test starts. Click the entry to jump back to it.
 
 Wall-clock times on bumps are estimated from when the page connected (±0.1 s, drifting a few
@@ -197,8 +209,10 @@ seconds per hour); elapsed times are exact.
 - Records go into a 120 s ring buffer in PSRAM, indexed by a sequence number.
 - A small hand-written HTTP server on core 0 serves:
   - `/`, the page, embedded at build time by `tools/embed_html.py`
-  - `/stream?from=SEQ`, endless binary frames: a 16-byte header with sequence number and
-    health counters, then raw samples
+  - `/stream?from=SEQ`, endless binary frames: a 16-byte header with sequence number,
+    health counters and a format version, then raw samples (accel, gyro and the latest
+    magnetometer reading; the format is described at the top of `src/main.cpp`). The page
+    refuses a format version it does not know and says to reload.
   - `/status`, JSON
   - `/csv?s=N`
   - `/scan`

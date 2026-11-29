@@ -76,5 +76,17 @@ int main() {
   CHECK(!jsonEsc("\x01", j6, sizeof j6));
   CHECK(!jsonEsc("", b, 0));
   printf("edge cases ok\n");
+
+  // AK09916 read: ST1 | HXL HXH HYL HYH HZL HZH | TMPS | ST2. X = 0x1234, Y = -2 (0xFFFE), Z = -32768.
+  uint8_t mo[6] = {9, 9, 9, 9, 9, 9};
+  const uint8_t rNew[9] = {0x01, 0x34, 0x12, 0xFE, 0xFF, 0x00, 0x80, 0x00, 0x00};
+  CHECK(magDecode(rNew, mo) == MAG_NEW);
+  CHECK(mo[0] == 0x12 && mo[1] == 0x34 && mo[2] == 0xFF && mo[3] == 0xFE && mo[4] == 0x80 && mo[5] == 0x00);
+  CHECK((int16_t)((mo[2] << 8) | mo[3]) == -2 && (int16_t)((mo[4] << 8) | mo[5]) == -32768);
+  const uint8_t rOld[9] = {0x00, 1, 2, 3, 4, 5, 6, 0, 0}, rOvf[9] = {0x01, 1, 2, 3, 4, 5, 6, 0, 0x08}, rDor[9] = {0x03, 1, 0, 2, 0, 3, 0, 0, 0x10};
+  CHECK(magDecode(rOld, mo) == MAG_NONE && mo[0] == 0x12);           // unchanged
+  CHECK(magDecode(rOvf, mo) == MAG_OVERFLOW && mo[0] == 0x12);       // unchanged
+  CHECK(magDecode(rDor, mo) == MAG_NEW && mo[1] == 1 && mo[5] == 3);  // DOR (skipped data) and reserved ST2 bits do not matter
+  printf("magDecode ok\n");
   return 0;
 }

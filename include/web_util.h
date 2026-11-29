@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdint.h>
 
 static inline int hexVal(char c) {
   if (c >= '0' && c <= '9') return c - '0';
@@ -119,4 +120,16 @@ static inline bool validPassphrase(const char *p) {
   if (n < 8 || n > 63) return false;
   for (size_t i = 0; i < n; i++) if ((unsigned char)p[i] < 32 || (unsigned char)p[i] > 126) return false;
   return true;
+}
+
+// AK09916 magnetometer (inside the ICM-20948): one read of ST1..ST2, registers 0x10-0x18 (9 bytes).
+// MAG_NEW: out[6] gets the X, Y, Z readings (two's complement, 0.15 uT/LSB) as big-endian int16, the byte
+// order of the IMU's FIFO records. MAG_NONE: no new measurement (ST1 DRDY clear); out is unchanged.
+// MAG_OVERFLOW: ST2 HOFL set, the reading is not valid (datasheet 9.4.3.6); out is unchanged.
+enum MagRead { MAG_NEW, MAG_NONE, MAG_OVERFLOW };
+static inline MagRead magDecode(const uint8_t r[9], uint8_t out[6]) {
+  if (!(r[0] & 0x01)) return MAG_NONE;
+  if (r[8] & 0x08) return MAG_OVERFLOW;
+  for (int k = 0; k < 3; k++) { out[2 * k] = r[2 + 2 * k]; out[2 * k + 1] = r[1 + 2 * k]; }   // little- to big-endian
+  return MAG_NEW;
 }

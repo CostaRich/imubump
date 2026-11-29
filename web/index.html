@@ -10,7 +10,8 @@ select,input,button{background:#1c2128;color:var(--fg);border:1px solid #333b45;
 button{cursor:pointer}button.on{background:#3a2a10;border-color:var(--thr)}button:disabled{opacity:.4;cursor:default}
 #status{color:var(--mut);font-family:ui-monospace,monospace;font-size:12px}#msg{color:var(--thr);font-size:12px}
 #pbbar{background:#1d2a3a;padding:6px 12px;border-bottom:1px solid var(--mk)}
-main{display:grid;grid-template-columns:1fr 300px;gap:8px;padding:8px}@media(max-width:800px){main{grid-template-columns:1fr}}
+main{display:grid;grid-template-columns:1fr 300px;gap:8px;padding:8px}
+@media(max-width:800px){main{grid-template-columns:1fr}#side{display:contents}#viz{order:-1}}   /* one column: orientation on top, not under the charts */
 .chart{position:relative;margin-bottom:6px}.chart span{position:absolute;left:6px;top:2px;color:var(--mut);font-size:11px;pointer-events:none}
 canvas{width:100%;display:block;background:#0c0f12;border:1px solid var(--grid);border-radius:4px;touch-action:none}
 #cO{cursor:grab}

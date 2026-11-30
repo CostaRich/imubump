@@ -47,6 +47,11 @@ single self-contained web page. The page does the analysis and shows it several 
 
 ## Parts, and why these
 
+**These are not recommendations.** Both boards came out of a drawer of spare parts and were used
+because they were on hand, not because they were selected for the job. imubump is a toy for learning
+what an IMU can hear and how to work with one. The sections below explain why they turned out to be
+good enough for that; a real product would choose its parts from its own requirements.
+
 The exact parts this firmware and page were built and tested on:
 
 | Part | Exact model / part number | Notes |

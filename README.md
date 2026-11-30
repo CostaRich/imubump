@@ -104,6 +104,73 @@ I2C bus, which leaves margin for register reads and retries. Going faster would 
 the filters off (aliasing) and moving to SPI. That's possible on this chip, but bumps
 show up clearly at 1 kHz.
 
+## What we learned about the ICM-20948
+
+Hard-won facts about this particular sensor, so nobody has to rediscover them. Register
+details are in `src/main.cpp`; the attitude and compass maths are in `web/index.html`.
+
+### Accelerometer and gyro
+
+- **The hardware FIFO is what makes the design work.** The chip queues 12-byte records
+  (accel xyz + gyro xyz, big-endian) and core 1 drains them every 2 ms, up to 40 records a
+  pass. Timing comes from the sensor's clock, so a WiFi stall never costs a sample.
+- **The FIFO byte count is often not a multiple of 12.** The chip writes a record byte by
+  byte, so a partial record at the tail is normal. Read only whole records; take real
+  overflow from `INT_STATUS_2`, not from the count. The FIFO runs in snapshot mode so a
+  full FIFO stops instead of silently misaligning. Any failed burst read leaves the FIFO
+  misaligned, so the firmware resets it.
+- **Its clock runs about 1.7% fast.** Nominal top rate with the anti-aliasing filters on is
+  1125 Hz; this chip delivers about 1144 Hz. The firmware measures the real rate every
+  second and sends it in every frame, and the page uses the measured rate for time.
+- **Registers live in four banks** behind `REG_BANK_SEL` (0x7F, present in every bank). The
+  firmware caches the current bank and forgets it on every reset or I2C error, because a
+  reset silently drops the chip back to bank 0.
+- **`ODR_ALIGN_EN` must be set** so accel and gyro sample on the same tick, otherwise the
+  FIFO records pair samples taken at slightly different times.
+- **Ranges that held up:** ±16 g accel (2048 counts per g, 0.5 mg resolution against about
+  4 mg of noise on a smooth move) and ±1000 dps gyro. Accel low-pass 473 Hz, gyro 197 Hz,
+  both below the 562 Hz Nyquist limit.
+
+### Gyro: drift is the lesson
+
+- Heading from the gyro alone wanders within a minute. The page learns gyro bias only
+  while the board is still: gyro steady within 1 dps and |a| within 5% of 1 g for a full
+  second.
+- A slow steady turn looks exactly like bias, so biases above 10 dps are never learned.
+- The accel correction of roll and pitch is low-passed at 5 Hz and trusted less the further
+  |a| is from 1 g; raw vibration passes through 1 g while pointing nowhere near gravity.
+
+### Magnetometer (AK09916): the adventure
+
+- **It is a separate chip** on the ICM's auxiliary I2C bus. The firmware uses bypass mode
+  (`INT_PIN_CFG` bit 1) to join that bus to ours, with the ICM's own I2C master off. Bypass
+  turns itself off on every IMU reset, so it is re-enabled after every re-init.
+- **Its axes do not match the board's.** On this hardware it reads the board's (x, -y, -z).
+  Rather than hard-code that, compass calibration tries all 24 axis rotations and keeps the
+  one under which the field turns the way the gyro says it should (dm/dt = m × ω). The
+  mounting is measured, not assumed.
+- **Calibration needs a long enough derivative window.** The first version differentiated
+  the field over one 28 ms hop and noise swamped the rotation; 0.15 s works. The real hand
+  tumble is a test fixture (`test/fixtures/tumble-cal.json`).
+- **It can stop measuring while still answering I2C.** Read ST1 through ST2 in one go
+  (reading ST2 releases the data lock). No new data for 200 ms streams "no reading"; 1 s
+  restarts continuous mode. A strong magnet sets HOFL (overflow) and also yields no reading.
+- **It needs hard-iron calibration like any compass.** The page fits an axis-aligned
+  ellipsoid (offset and per-axis scale) with coverage, field-strength and scatter checks,
+  and only pulls the heading to north while the field strength is within 25% of the
+  calibrated value and tilt is trusted.
+- **Sanity numbers from Costa Rica:** inclination +32°, 29.5 µT (about +30 to +35° expected).
+  Heading matched a phone compass at north; the E/S/W comparison is still an open item.
+- **It costs memory.** Three more axes grew the ring record from 12 to 18 bytes, so the
+  120 s buffer needs 2.4 MB of PSRAM.
+
+### Not used, by choice
+
+- The chip's on-board motion processor (DMP) is untouched. All fusion runs in the browser,
+  which keeps the firmware small and every result replayable from raw data.
+- SPI at 7 MHz with the filters off would allow accel up to 4.5 kHz (TD-16). Bumps show
+  clearly at 1 kHz over I2C, so it has not been needed.
+
 ## Wiring
 
 | ICM-20948 breakout | ESP32-S3 |

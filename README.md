@@ -47,6 +47,15 @@ single self-contained web page. The page does the analysis and shows it several 
 
 ## Parts, and why these
 
+The exact parts this firmware and page were built and tested on:
+
+| Part | Exact model / part number | Notes |
+|---|---|---|
+| Microcontroller | Lonely Binary **LB-ESP32S3-N16R8**, IPEX (external antenna) variant | ESP32-S3, 16 MB flash, 8 MB octal PSRAM, native USB-C. Sold on [lonelybinary.com](https://lonelybinary.com/products/s3) and on Amazon by Lonely Binary, where the current listing is the "Gold Edition" (part LB-ESP32S3-GOLD-N16R8, ASIN B0FFLXM9KL). Get the IPEX version, not the PCB-antenna one, and attach the u.FL antenna before powering it. |
+| IMU | TDK InvenSense **ICM-20948** on the SparkFun 9DoF IMU Breakout, **SEN-15335** (Qwiic) | SparkFun has retired this board. Resellers (The Pi Hut, Core Electronics, RobotShop, RS) may still have stock. The Adafruit ICM-20948 breakout uses the same chip and the same default I2C address (0x69), so it should work unchanged, though it has not been tested here. |
+| Antenna | 2.4 GHz WiFi antenna with a u.FL / IPEX connector | Any short stub or cable antenna works; the board has no PCB antenna. |
+
+
 ### Microcontroller: ESP32-S3 with 16 MB flash, 8 MB PSRAM and an external antenna (LB-ESP32S3-N16R8, IPEX variant)
 
 - **WiFi built in.** The board has to stream data off a moving part with no cable to the

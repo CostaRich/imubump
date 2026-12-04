@@ -33,6 +33,14 @@
 - [ ] TD-18 One `sendHeaders()` helper for all HTTP responses (four hand-written copies today).
 - [ ] TD-32 `/csv` timestamps: `t_s` is computed in single-precision float from the nominal 1125 Hz, so after about 4 h of uptime adjacent rows share a timestamp, and the times disagree with the page (which uses the measured rate). Use double arithmetic and the measured rate (`g_rate`, falling back to nominal when it is 0), and state the rate used in a `# rate_hz=` comment line after the header. Row formatting moves to a pure helper in `web_util.h` with a host test at seq 20 000 000, including the magnetometer columns (TD-36): µT conversion, empty fields for an all-zero reading, and the snprintf truncation clamp.
 
+## Low-frequency structural sway (Rich, 2026-12-03, from the hrt Cube column-sway TD)
+
+Use case: units strapped to the top, middle and bottom of a library column and on the transporter it carries, to measure how a column sways after a horizontal move and how long it takes to settle. Column sway is likely a few Hz. The current processing removes it: the lowest high-pass is 5 Hz (default 10) and spectrogram bins are about 9 Hz wide. The raw accel is recorded, so nothing is lost; it is the analysis that cannot see it.
+
+- [ ] TD-38 Low-frequency mode: a high-pass option at or below 0.5 Hz (with a matching vibration trace), and a dominant-frequency and damping estimate for 0.5 to 20 Hz. Use either a long FFT (at least 4 s windows, under 0.25 Hz resolution) or a fit of a decaying sinusoid to the raw accel after a mark. Report frequency, damping ratio and peak amplitude in mm as well as g (double-integrated over the decay only). Test: synthetic 2.0 Hz, 2 % damping decay plus noise recovers the frequency within 0.05 Hz and the damping within 20 %.
+- [ ] TD-39 Settle-time metric: from a "motion stopped" mark (manual, or TD-21 trigger), the time until the low-frequency envelope stays below a set threshold (g, or mm after TD-38) for a hold time. Show it in the bump list and in the CSV. Test: a synthetic decay with a known time constant gives the expected settle time for the threshold.
+- [ ] TD-40 Time-align several units on one move. Either a shared clock (one unit as time master over WiFi, offset and drift estimated from exchanged timestamps), or a common event: a sharp tap felt by every unit, located to one sample in each recording and used to shift them. Open several recordings in one page with their traces overlaid. Depends on TD-21 if a wired trigger is used. Test: two synthetic recordings with a known offset and a shared tap align to within 2 samples.
+
 ## Page
 
 - [ ] TD-33 Warn before discarding unsaved history: a `beforeunload` prompt, and a confirm on the "keep" selector, when the live processor holds more than 60 s that has not been saved since it arrived. The "unsaved" decision is a pure function with a test. No prompt in demo mode or when nothing has been recorded.
